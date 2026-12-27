@@ -27,6 +27,8 @@
 - 两份固定提交分别展示国内/国际 host、platform 与 UA 的不同版本；CangShui 的 profile 对照为国内 `copilot.tencent.com`/`CLI` 与国际 `www.workbuddy.ai`/`workbuddy-ai`。此处是参考源码事实，不等于已由平台正式发布的稳定 API。
 - [CangShui 的模型目录源码](https://github.com/CangShui/workbuddy-gateway/blob/f479538f542c1b2bb240b74d57eefdee12c3e969/models.go)读取 `/v3/config` 和 `/v2/enterprises/personal/models`，从 `models[]`抽取模型字段，缓存成功目录并在目录获取失败时保留缓存。其他参考实现存在静态模型清单，目录内容随版本变化，不能把其列表当作现时全集。
 - 公开的 [CodeBuddy HTTP API Beta 文档](https://www.workbuddy.cn/docs/cli/http-api)针对 CLI 的本地 HTTP API；其用途和账号 OAuth 转网关 API 不同，不能据此宣称本项目的上游反代接口得到官方支持。
+- **本地真实账号初始探测（2026-12-27，国内 OAuth）**：设备流成功并持久化单账号；初始 `GET /v3/config` 使用 Authorization Bearer 和网关 UA，返回 HTTP 400 / `code=12403`。CangShui 固定提交的 `models.go` 同时明确列出 `/v3/config`、`/v2/enterprises/personal/models` 两个目录来源，并为国内 `/v3/config` 设置 CodeBuddy CLI UA、`X-Requested-With`、`X-Client-Version`、`X-Client-Platform`、`X-Client-Product`；随后按该证据补齐请求头和回退端点。原始 OAuth token、响应正文和 API key 均未写入文档或普通日志。
+- **本地真实协议验收（2026-12-27，国内 OAuth）**：同一授权账号在补充目录头和个人目录回退后，`GET /v1/models` 返回 HTTP 200、20 个账号可用模型。`qwen4-max` 非流式 Chat 返回 HTTP 200、正文 `OK`、真实 usage `27/12/39`；同模型 SSE 返回 HTTP 200、9 个 data 帧、一个 `[DONE]` 且无 error event。`tool_choice:"required"` 返回一个 `echo_value` tool call，随后提交固定 tool result 的多轮请求返回 HTTP 200、finish `stop`。强制函数对象形式由网关明确拒绝为 `400 unsupported_feature`，因为上游对该形状返回 `11101`。测试没有执行外部工具；原始 OAuth token、响应正文和 API key 只存在于权限受限临时目录，未写入文档或普通日志。
 
 ### Chat、SSE、工具与推理
 
@@ -66,11 +68,11 @@ Manager 的账号页、仪表盘与统计页把取数失败和空结果拆开；
 
 - 国内与国际区域的当前 OAuth platform、请求头、UA、TLS/代理需求及授权 URL 交互。
 - `11217` 之外错误码及 HTTP 状态组合；账号查询端点在各区域是否可选，JWT claim 格式变化。
-- `/v3/config` 对不同账号/区域的精确响应 schema、缓存头及访问权限。
-- Chat 对 tool choice、并行调用、`stream_options.include_usage`、reasoning 字段、多模态、max output 和消息内容块的实际支持。
+- `/v3/config` 对不同账号/区域的精确响应 schema、缓存头及访问权限；国内账号已通过目录头和第二端点回退完成一次真实模型目录验收，国际区域仍待验证。
+- Chat 对 tool choice、并行调用、`stream_options.include_usage`、reasoning 字段、多模态、max output 和消息内容块的全面支持；本次仅验证了 `qwen4-max` 的普通 Chat、SSE、字符串 `tool_choice:"required"` 和一轮工具结果回传。
 - 上游 SSE 是否有 `event:`、空行之外心跳、CRLF、跨行 data、粘帧和末尾 usage 变体。
 - 凭据刷新是否轮换 refresh token、何种 401 可恢复、并发刷新冲突语义。
 - 国际版是否可用与国内相同的模型端点/目录；模型 ID 和能力不断变更。
-- 真实账号请求、额度统计、TTFT 和连接池性能。当前工作区无授权凭据，本报告没有做真实服务调用。
+- 其他真实账号请求、额度统计和连接池性能；本次仅观察到 `qwen4-max` 的单次真实请求 usage 与网关日志 TTFT，未做性能基准。
 
-在取得获授权测试账号和可公开的脱敏请求样本前，上述条目不能被文档或 UI 标注为“官方已验证”。
+国内账号的上述一次实机结果仅证明该账号、该时间点和该客户端请求形状；国际区域、其他账号、模型能力漂移、额度口径和上游官方稳定性仍不能标注为全面验证。

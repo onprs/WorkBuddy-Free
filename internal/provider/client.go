@@ -17,9 +17,16 @@ import (
 	"github.com/onprs/workbuddy-free/internal/credential"
 )
 
-const userAgent = "WorkBuddy-Free-Gateway/0.1"
+const (
+	userAgentCN   = "CLI/2.191.3 CodeBuddy/2.191.3"
+	userAgentIntl = "WorkBuddy/5.8.3 WorkBuddy AI/5.8.3 CLI/2.63.2"
+)
 
 var ErrLoginPending = errors.New("authorization is still pending")
+
+type UnsupportedFeatureError struct{ Feature string }
+
+func (e *UnsupportedFeatureError) Error() string { return "unsupported upstream feature: " + e.Feature }
 
 type UpstreamError struct {
 	StatusCode int
@@ -69,7 +76,7 @@ func New(timeout time.Duration) *Client {
 			"cn":   "https://copilot.tencent.com",
 			"intl": "https://www.workbuddy.ai",
 		},
-		UA:             userAgent,
+		UA:             userAgentCN,
 		ControlTimeout: timeout,
 		logins:         make(map[string]*loginSession),
 	}
@@ -101,6 +108,27 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body []by
 		if cred.AccessToken != "" {
 			req.Header.Set("Authorization", "Bearer "+cred.AccessToken)
 		}
+		req.Header.Set("X-Product", "SaaS")
+		if cred.Region == "intl" {
+			req.Header.Set("User-Agent", userAgentIntl)
+		} else {
+			req.Header.Set("User-Agent", userAgentCN)
+		}
+		if strings.HasSuffix(endpoint, "/v3/config") {
+			req.Header.Set("X-Requested-With", "XMLHttpRequest")
+			if cred.Region == "cn" {
+				req.Header.Set("X-Client-Version", "2.191.3")
+				req.Header.Set("X-Client-Platform", "linux")
+				req.Header.Set("X-Client-Product", "CodeBuddy")
+			} else {
+				req.Header.Set("X-IDE-Type", "WorkBuddy")
+				req.Header.Set("X-IDE-Name", "WorkBuddy")
+				req.Header.Set("X-IDE-Version", "5.8.3")
+			}
+		} else if strings.HasSuffix(endpoint, "/v2/enterprises/personal/models") {
+			req.Header.Set("X-Client-ID", "codebuddy-cli")
+			req.Header.Set("X-Client-Version", "2.191.3")
+		}
 		if cred.UID != "" {
 			req.Header.Set("X-User-Id", cred.UID)
 		}
@@ -110,7 +138,6 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body []by
 		if cred.Domain != "" {
 			req.Header.Set("X-Domain", cred.Domain)
 		}
-		req.Header.Set("X-Product", "SaaS")
 	}
 	return c.HTTP.Do(req)
 }
@@ -125,6 +152,13 @@ func (c *Client) Chat(ctx context.Context, account credential.Credential, raw []
 		return nil, err
 	}
 	request["stream"] = json.RawMessage("true")
+	if rawChoice, exists := request["tool_choice"]; exists {
+		normalized, normalizeErr := normalizeToolChoice(rawChoice)
+		if normalizeErr != nil {
+			return nil, normalizeErr
+		}
+		request["tool_choice"] = normalized
+	}
 	if _, exists := request["stream_options"]; !exists {
 		request["stream_options"] = json.RawMessage(`{"include_usage":true}`)
 	}
@@ -142,6 +176,27 @@ func (c *Client) Chat(ctx context.Context, account credential.Credential, raw []
 	return nil, readUpstreamError(resp)
 }
 
+func normalizeToolChoice(raw json.RawMessage) (json.RawMessage, error) {
+	var choice string
+	if json.Unmarshal(raw, &choice) == nil {
+		return raw, nil
+	}
+	var object struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &object); err != nil || strings.TrimSpace(object.Type) == "" {
+		return nil, &UnsupportedFeatureError{Feature: "tool_choice must be a string"}
+	}
+	switch strings.ToLower(strings.TrimSpace(object.Type)) {
+	case "auto", "none", "required":
+		return json.Marshal(strings.ToLower(strings.TrimSpace(object.Type)))
+	case "function":
+		return nil, &UnsupportedFeatureError{Feature: "forced function tool_choice"}
+	default:
+		return nil, &UnsupportedFeatureError{Feature: "tool_choice type " + object.Type}
+	}
+}
+
 func (c *Client) Models(ctx context.Context, account credential.Credential) ([]Model, error) {
 	if c.ControlTimeout > 0 {
 		var cancel context.CancelFunc
@@ -152,10 +207,28 @@ func (c *Client) Models(ctx context.Context, account credential.Credential) ([]M
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.request(ctx, http.MethodGet, base+"/v3/config", nil, &account)
-	if err != nil {
-		return nil, err
+	var firstErr error
+	for _, path := range []string{"/v3/config", "/v2/enterprises/personal/models"} {
+		resp, err := c.request(ctx, http.MethodGet, base+path, nil, &account)
+		if err != nil {
+			return nil, err
+		}
+		models, err := parseModelResponse(resp)
+		if err == nil {
+			return models, nil
+		}
+		var upstream *UpstreamError
+		if errors.As(err, &upstream) && (upstream.StatusCode == http.StatusUnauthorized || upstream.StatusCode == http.StatusForbidden || upstream.StatusCode == http.StatusTooManyRequests) {
+			return nil, err
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
+	return nil, firstErr
+}
+
+func parseModelResponse(resp *http.Response) ([]Model, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, readUpstreamErrorBody(resp)
@@ -194,6 +267,16 @@ func parseModels(raw []byte) ([]Model, error) {
 			MaxInputTokens  int64  `json:"maxInputTokens"`
 			MaxOutputTokens int64  `json:"maxOutputTokens"`
 		} `json:"models"`
+		Agents []struct {
+			Name   string   `json:"name"`
+			Models []string `json:"models"`
+		} `json:"agents"`
+		Agent struct {
+			Agents []struct {
+				Name   string   `json:"name"`
+				Models []string `json:"models"`
+			} `json:"agents"`
+		} `json:"agent"`
 	}
 	if err := json.Unmarshal(data, &wrapper); err != nil || wrapper.Models == nil {
 		var direct []struct {
@@ -207,10 +290,29 @@ func parseModels(raw []byte) ([]Model, error) {
 		}
 		wrapper.Models = direct
 	}
+	allowed := make(map[string]struct{})
+	agents := wrapper.Agents
+	if len(agents) == 0 {
+		agents = wrapper.Agent.Agents
+	}
+	filterToCLI := false
+	for _, agent := range agents {
+		if strings.EqualFold(strings.TrimSpace(agent.Name), "cli") {
+			filterToCLI = true
+			for _, id := range agent.Models {
+				allowed[strings.TrimSpace(id)] = struct{}{}
+			}
+		}
+	}
 	models := make([]Model, 0, len(wrapper.Models))
 	seen := make(map[string]struct{}, len(wrapper.Models))
 	for _, item := range wrapper.Models {
 		id := strings.TrimSpace(item.ID)
+		if filterToCLI {
+			if _, ok := allowed[id]; !ok {
+				continue
+			}
+		}
 		if id == "" {
 			continue
 		}

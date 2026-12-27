@@ -26,15 +26,58 @@ func TestModelsReadDynamicCatalogAndDeduplicate(t *testing.T) {
 		if r.URL.Path != "/v3/config" || r.Header.Get("Authorization") != "Bearer access" {
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
-		_, _ = w.Write([]byte(`{"code":0,"data":{"models":[{"id":"model-a","name":"A","maxInputTokens":99},{"id":"model-a"},{"id":"model-b"}]}}`))
+		if r.Header.Get("User-Agent") != userAgentCN || r.Header.Get("X-Client-Platform") != "linux" || r.Header.Get("X-Client-Product") != "CodeBuddy" || r.Header.Get("X-Product") != "SaaS" || r.Header.Get("X-Requested-With") != "XMLHttpRequest" {
+			t.Fatalf("required catalog headers are missing")
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"agents":[{"name":"cli","models":["model-a"]}],"models":[{"id":"model-a","name":"A","maxInputTokens":99},{"id":"model-a"},{"id":"model-ui"},{"id":"model-b"}]}}`))
 	}))
 	defer server.Close()
 	client := New(time.Second)
 	client.HTTP = server.Client()
 	client.Bases["cn"] = server.URL
 	models, err := client.Models(context.Background(), credential.Credential{Region: "cn", AccessToken: "access"})
-	if err != nil || len(models) != 2 || models[0].MaxInputTokens != 99 {
+	if err != nil || len(models) != 1 || models[0].ID != "model-a" || models[0].MaxInputTokens != 99 {
 		t.Fatalf("models = %#v, %v", models, err)
+	}
+}
+
+func TestModelsKeepCatalogWhenNoCLIAgentIsPresent(t *testing.T) {
+	models, err := parseModels([]byte(`{"code":0,"data":{"agents":[{"name":"ide","models":["model-ui"]}],"models":[{"id":"model-ui"}]}}`))
+	if err != nil || len(models) != 1 || models[0].ID != "model-ui" {
+		t.Fatalf("models=%#v err=%v", models, err)
+	}
+}
+
+func TestModelsFallsBackToPersonalCatalog(t *testing.T) {
+	var paths []string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if len(paths) == 1 {
+			_, _ = w.Write([]byte(`{"code":12403,"msg":"not available","data":{}}`))
+			return
+		}
+		if r.URL.Path != "/v2/enterprises/personal/models" || r.Header.Get("X-Client-ID") != "codebuddy-cli" {
+			t.Errorf("unexpected fallback request %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"models":[{"id":"personal-model"}]}}`))
+	}))
+	defer server.Close()
+	client := New(time.Second)
+	client.HTTP = server.Client()
+	client.Bases["cn"] = server.URL
+	models, err := client.Models(context.Background(), credential.Credential{Region: "cn", AccessToken: "access"})
+	if err != nil || len(models) != 1 || models[0].ID != "personal-model" || len(paths) != 2 {
+		t.Fatalf("models=%#v paths=%v err=%v", models, paths, err)
+	}
+}
+
+func TestNormalizeToolChoiceRejectsForcedFunctionObject(t *testing.T) {
+	if _, err := normalizeToolChoice(json.RawMessage(`{"type":"function","function":{"name":"echo_value"}}`)); err == nil {
+		t.Fatal("forced function tool choice accepted")
+	}
+	value, err := normalizeToolChoice(json.RawMessage(`{"type":"auto"}`))
+	if err != nil || string(value) != `"auto"` {
+		t.Fatalf("auto tool choice = %s, %v", value, err)
 	}
 }
 

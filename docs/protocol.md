@@ -87,4 +87,4 @@ Tool Calling 依靠 Chat 原生字段：`tools`、`tool_choice`、`parallel_tool
 
 ## 实证限制
 
-当前工作区无授权 token，不调用真实上游。Mock Server 可验证 request path、headers、envelope、SSE、tool fragments、usage、HTTP error、业务 error、401 refresh 和 context cancellation；它只能证明本项目实现的自洽性，不能证明腾讯平台接受、模型工具行为正确或额度 usage 口径正确。真实账号验收需之后在用户获授权的环境完成并记录脱敏样本。
+2026-12-27 已在用户自行完成中国区 OAuth 的隔离实例中验证：模型目录 HTTP 200（20 项）、`qwen4-max` Chat 非流式 HTTP 200、SSE HTTP 200 且单个 `[DONE]`、字符串 `tool_choice:"required"` 产生 tool call，提交固定 tool result 后多轮 HTTP 200。`hy4std` 在 `max_tokens=16` 下曾以 `length` 结束且正文为空，说明模型思考/输出预算必须按模型选择；不能把一次模型结果推广到所有模型。上游不接受强制函数对象 `tool_choice`（实测业务码 `11101`），网关现在显式返回 `unsupported_feature`。Mock Server 仍用于覆盖粘帧、损坏帧、取消、刷新并发等难以安全构造的异常；国际区域、其他账号、额度口径和长期兼容性仍未验证。

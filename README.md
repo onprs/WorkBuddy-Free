@@ -2,13 +2,13 @@
 
 轻量级 WorkBuddy / CodeBuddy API Gateway。项目基于公开协议线索独立实现，参考项目与未确认行为见 [`docs/research.md`](docs/research.md)。
 
-> Phase 1 已完成：单账号凭据管理、OpenAI Chat Completions、动态模型目录、SSE 和 Tool Calling。真实账号/模型调用尚未验证；Mock 测试只证明网关自身行为。
+> Phase 1 已完成：单账号凭据管理、OpenAI Chat Completions、动态模型目录、SSE 和 Tool Calling。已用中国区 OAuth 测试账号完成一次真实目录、Chat、SSE 和工具多轮验收；国际区域和其他账号仍未验证。
 
 ## 当前接口
 
 - 管理端：`GET /health`、`GET /admin/api/accounts`、`POST /admin/api/accounts/import`、`POST /admin/api/accounts/oauth/start`、`POST /admin/api/accounts/oauth/{id}/poll`、`DELETE /admin/api/accounts?id=<id>`、`GET/POST /admin/api/keys`、`PATCH /admin/api/keys/{id}`、`DELETE /admin/api/keys/{id}`。
 - 模型端：`GET /v1/models`、`POST /v1/chat/completions`。
-- `responses`、Anthropic Messages、额度、统计、WebUI 和多账号调度暂未实现。没有可用账号、key 或模型时返回明确错误；不会返回静态假模型或估算 token。
+- `responses`、Anthropic Messages、额度、统计、WebUI 和多账号调度暂未实现。没有可用账号、key 或模型时返回明确错误；不会返回静态假模型或估算 token。上游不接受强制函数对象 `tool_choice`，此形状返回明确的 `unsupported_feature`；字符串 `auto`、`required` 等按上游协议传递。
 
 ## 本地运行
 

@@ -119,6 +119,12 @@ func (g *Gateway) Models(ctx context.Context) ([]provider.Model, bool, error) {
 	if hasCache && now.Before(cached.staleUntil) {
 		return append([]provider.Model(nil), cached.models...), true, nil
 	}
+	var upstreamErr *provider.UpstreamError
+	if errors.As(fetchErr, &upstreamErr) {
+		g.Logger.Warn("model_catalog_failed", "region", account.Region, "account_id", account.ID, "upstream_status", upstreamErr.StatusCode, "upstream_code", upstreamErr.Code)
+	} else {
+		g.Logger.Warn("model_catalog_failed", "region", account.Region, "account_id", account.ID, "error_class", "transport_or_schema")
+	}
 	return nil, false, mapProviderError(fetchErr)
 }
 
@@ -175,6 +181,12 @@ func (g *Gateway) Chat(w http.ResponseWriter, r *http.Request, requestID, keyID 
 		}
 	}
 	if err != nil {
+		var upstreamErr *provider.UpstreamError
+		if errors.As(err, &upstreamErr) {
+			g.Logger.Warn("chat_upstream_failed", "account_id", account.ID, "model", model, "upstream_status", upstreamErr.StatusCode, "upstream_code", upstreamErr.Code)
+		} else {
+			g.Logger.Warn("chat_upstream_failed", "account_id", account.ID, "model", model, "error_class", "transport_or_schema")
+		}
 		apiErr := mapProviderError(err)
 		if apiErr.RetryAfter != "" {
 			w.Header().Set("Retry-After", apiErr.RetryAfter)
@@ -291,6 +303,10 @@ func (g *Gateway) logRequest(requestID, keyID, model string, status int, started
 }
 
 func mapProviderError(err error) *APIError {
+	var unsupported *provider.UnsupportedFeatureError
+	if errors.As(err, &unsupported) {
+		return &APIError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "unsupported_feature", Message: unsupported.Error()}
+	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		return apiErr
