@@ -7,14 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/onprs/workbuddy-free/internal/credential"
+	"github.com/onprs/workbuddy-free/internal/transport"
 )
 
 const (
@@ -23,6 +24,16 @@ const (
 )
 
 var ErrLoginPending = errors.New("authorization is still pending")
+var ErrQuotaUnsupported = errors.New("quota is unsupported by this upstream")
+
+// Quota contains only values returned by the upstream resource summary.
+type Quota struct {
+	Remaining *float64
+	Total     *float64
+	Unit      string
+	Plan      string
+	ResetAt   int64
+}
 
 type UnsupportedFeatureError struct{ Feature string }
 
@@ -54,32 +65,64 @@ type Client struct {
 	Bases          map[string]string
 	UA             string
 	ControlTimeout time.Duration
+	ResolveHTTP    func(context.Context, string) (*http.Client, error)
+	pool           *transport.Pool
 	mu             sync.Mutex
 	logins         map[string]*loginSession
+	starting       int
 }
 
 func New(timeout time.Duration) *Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: timeout,
-	}
+	pool := transport.NewPool()
+	client, _ := pool.Client("", timeout)
 	return &Client{
-		HTTP: &http.Client{Transport: transport},
+		HTTP: client,
 		Bases: map[string]string{
 			"cn":   "https://copilot.tencent.com",
 			"intl": "https://www.workbuddy.ai",
 		},
 		UA:             userAgentCN,
 		ControlTimeout: timeout,
+		pool:           pool,
 		logins:         make(map[string]*loginSession),
 	}
+}
+
+func (c *Client) httpClient(ctx context.Context) (*http.Client, error) {
+	var client *http.Client
+	var err error
+	if c.ResolveHTTP != nil {
+		client, err = c.ResolveHTTP(ctx, transport.ProxyID(ctx))
+	} else if id := transport.ProxyID(ctx); id == "" {
+		client = c.HTTP
+	} else {
+		client, err = c.pool.Client(id, c.ControlTimeout)
+	}
+	if err != nil {
+		return nil, err
+	}
+	copy := *client
+	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &copy, nil
+}
+
+func (c *Client) TestProxy(ctx context.Context) (time.Duration, error) {
+	client, err := c.httpClient(ctx)
+	if err != nil {
+		return 0, err
+	}
+	started := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.workbuddy.ai/", nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return time.Since(started), nil
 }
 
 func (c *Client) base(region string) (string, error) {
@@ -114,6 +157,13 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body []by
 		} else {
 			req.Header.Set("User-Agent", userAgentCN)
 		}
+		if strings.HasSuffix(endpoint, "/billing/meter/get-user-resource-summary") {
+			req.Header.Set("X-IDE-Type", "WorkBuddy")
+			if cred.Region == "intl" {
+				req.Header.Set("X-IDE-Name", "WorkBuddy")
+				req.Header.Set("X-IDE-Version", "5.8.3")
+			}
+		}
 		if strings.HasSuffix(endpoint, "/v3/config") {
 			req.Header.Set("X-Requested-With", "XMLHttpRequest")
 			if cred.Region == "cn" {
@@ -139,7 +189,143 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body []by
 			req.Header.Set("X-Domain", cred.Domain)
 		}
 	}
-	return c.HTTP.Do(req)
+	client, err := c.httpClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req)
+}
+
+// Quota calls the read-only summary described at
+// https://github.com/xiaoran7/cpa-gate/blob/4cba2d9c0e110f988e6d2b703657440f236d573d/lib/upstream/sync.mjs
+// and its contract at docs/workbuddy-integration.md (third-party implementation evidence;
+// the upstream does not publish this contract).
+// It never mutates resource packages or account state.
+func (c *Client) Quota(ctx context.Context, account credential.Credential) (Quota, error) {
+	base, err := c.base(account.Region)
+	if err != nil {
+		return Quota{}, err
+	}
+	if account.AccessToken == "" {
+		return Quota{}, errors.New("credential has no access token")
+	}
+	if account.Domain == "" {
+		if account.Region == "cn" {
+			account.Domain = "www.codebuddy.cn"
+		} else {
+			account.Domain = "www.workbuddy.ai"
+		}
+	}
+	if c.ControlTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.ControlTimeout)
+		defer cancel()
+	}
+	endpoint := base + "/billing/meter/get-user-resource-summary"
+	resp, err := c.request(ctx, http.MethodPost, endpoint, []byte("{}"), &account)
+	if err != nil {
+		return Quota{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return Quota{}, readUpstreamError(resp)
+	}
+	var envelope struct {
+		Code int             `json:"code"`
+		Data json.RawMessage `json:"data"`
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
+	resp.Body.Close()
+	if readErr != nil {
+		return Quota{}, readErr
+	}
+	if len(raw) > 1<<20 {
+		return Quota{}, errors.New("quota response exceeded 1 MiB")
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return Quota{}, fmt.Errorf("invalid quota response: %w", err)
+	}
+	if envelope.Code != 0 {
+		return Quota{}, &UpstreamError{Code: envelope.Code}
+	}
+	var data struct {
+		Packages []struct {
+			Name   string          `json:"PackageName"`
+			Code   string          `json:"PackageCode"`
+			Remain json.RawMessage `json:"CycleRemainCapacity"`
+			Total  json.RawMessage `json:"CycleTotalCapacity"`
+			Unit   string          `json:"CapacityUnit"`
+		} `json:"Packages"`
+	}
+	if err := json.Unmarshal(envelope.Data, &data); err != nil {
+		return Quota{}, fmt.Errorf("invalid quota summary: %w", err)
+	}
+	if data.Packages == nil {
+		var top struct {
+			Packages []struct {
+				Name   string          `json:"PackageName"`
+				Code   string          `json:"PackageCode"`
+				Remain json.RawMessage `json:"CycleRemainCapacity"`
+				Total  json.RawMessage `json:"CycleTotalCapacity"`
+				Unit   string          `json:"CapacityUnit"`
+			} `json:"Packages"`
+		}
+		if err := json.Unmarshal(raw, &top); err != nil {
+			return Quota{}, fmt.Errorf("invalid quota summary: %w", err)
+		}
+		data.Packages = top.Packages
+	}
+	quota := Quota{}
+	var remain, total float64
+	var gotRemain, gotTotal bool
+	unitSet := false
+	for _, pkg := range data.Packages {
+		if v, ok := quotaNumber(pkg.Remain); ok {
+			remain += v
+			gotRemain = true
+		}
+		if v, ok := quotaNumber(pkg.Total); ok {
+			total += v
+			gotTotal = true
+		}
+		if !unitSet {
+			quota.Unit = pkg.Unit
+			unitSet = true
+		} else if pkg.Unit != quota.Unit {
+			return Quota{}, ErrQuotaUnsupported
+		}
+		if quota.Plan == "" {
+			quota.Plan = pkg.Name
+			if quota.Plan == "" {
+				quota.Plan = pkg.Code
+			}
+		}
+	}
+	if len(data.Packages) == 0 || (!gotRemain && !gotTotal) {
+		return Quota{}, ErrQuotaUnsupported
+	}
+	if gotRemain {
+		quota.Remaining = &remain
+	}
+	if gotTotal {
+		quota.Total = &total
+	}
+	return quota, nil
+}
+
+func quotaNumber(raw json.RawMessage) (float64, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, false
+	}
+	var n float64
+	if json.Unmarshal(raw, &n) == nil {
+		return n, true
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		return v, err == nil
+	}
+	return 0, false
 }
 
 func (c *Client) Chat(ctx context.Context, account credential.Credential, raw []byte) (*http.Response, error) {

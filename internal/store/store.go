@@ -19,8 +19,6 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var ErrAccountExists = errors.New("a different account is already active; remove it before replacing credentials")
-
 type Store struct {
 	db  *sql.DB
 	key []byte
@@ -53,28 +51,7 @@ func Open(path string, encryptionKey []byte) (*Store, error) {
 			return nil, fmt.Errorf("configure SQLite: %w", err)
 		}
 	}
-	if _, err := db.Exec(`
-CREATE TABLE IF NOT EXISTS accounts (
-  id TEXT PRIMARY KEY,
-  region TEXT NOT NULL,
-  uid TEXT NOT NULL DEFAULT '',
-  domain TEXT NOT NULL DEFAULT '',
-  nickname TEXT NOT NULL DEFAULT '',
-  enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
-  sealed_credential BLOB NOT NULL,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS api_keys (
-  id TEXT PRIMARY KEY,
-  prefix TEXT NOT NULL,
-  key_hash BLOB NOT NULL UNIQUE,
-  note TEXT NOT NULL DEFAULT '',
-  enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
-  created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS api_keys_prefix_enabled ON api_keys(prefix, enabled);
-`); err != nil {
+	if err := migrate(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate SQLite: %w", err)
 	}
@@ -91,6 +68,31 @@ func (s *Store) SaveAccount(c credential.Credential) error {
 	if err := credential.Validate(c); err != nil {
 		return err
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var sealedCurrent []byte
+	var enabled bool
+	var proxyID string
+	err = tx.QueryRow("SELECT sealed_credential,enabled,proxy_id FROM accounts WHERE id=?", c.ID).Scan(&sealedCurrent, &enabled, &proxyID)
+	if err == nil {
+		currentJSON, err := credential.Open(s.key, sealedCurrent)
+		if err != nil {
+			return err
+		}
+		var current credential.Credential
+		if err := json.Unmarshal(currentJSON, &current); err != nil {
+			return err
+		}
+		c.Enabled, c.ProxyID, c.CreatedAt = enabled, proxyID, current.CreatedAt
+		if c.Note == "" {
+			c.Note = current.Note
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	if c.CreatedAt.IsZero() {
 		c.CreatedAt = time.Now().UTC()
 	}
@@ -103,22 +105,13 @@ func (s *Store) SaveAccount(c credential.Credential) error {
 	if err != nil {
 		return err
 	}
-	tx, err := s.db.Begin()
+	_, err = tx.Exec(`INSERT INTO accounts(id,region,uid,domain,nickname,enabled,proxy_id,sealed_credential,created_at,updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET region=excluded.region,uid=excluded.uid,domain=excluded.domain,nickname=excluded.nickname,sealed_credential=excluded.sealed_credential,updated_at=excluded.updated_at`,
+		c.ID, c.Region, c.UID, c.Domain, c.Nickname, c.Enabled, c.ProxyID, sealed, c.CreatedAt.Unix(), c.UpdatedAt.Unix())
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	var current string
-	err = tx.QueryRow("SELECT id FROM accounts LIMIT 1").Scan(&current)
-	if err == nil && current != c.ID {
-		return ErrAccountExists
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	_, err = tx.Exec(`INSERT INTO accounts(id,region,uid,domain,nickname,enabled,sealed_credential,created_at,updated_at)
-VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET region=excluded.region,uid=excluded.uid,domain=excluded.domain,nickname=excluded.nickname,enabled=excluded.enabled,sealed_credential=excluded.sealed_credential,updated_at=excluded.updated_at`,
-		c.ID, c.Region, c.UID, c.Domain, c.Nickname, boolInt(c.Enabled), sealed, c.CreatedAt.Unix(), c.UpdatedAt.Unix())
+	_, err = tx.Exec(`INSERT INTO account_state(account_id,status) VALUES(?,'Active') ON CONFLICT(account_id) DO UPDATE SET status='Active',last_error='',ready_at=0`, c.ID)
 	if err != nil {
 		return err
 	}
@@ -126,7 +119,7 @@ VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET region=excluded.region,u
 }
 
 func (s *Store) ListAccounts() ([]credential.Credential, error) {
-	rows, err := s.db.Query("SELECT sealed_credential FROM accounts ORDER BY created_at,id")
+	rows, err := s.db.Query("SELECT sealed_credential,enabled,proxy_id FROM accounts ORDER BY created_at,id")
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +127,9 @@ func (s *Store) ListAccounts() ([]credential.Credential, error) {
 	accounts := make([]credential.Credential, 0, 1)
 	for rows.Next() {
 		var sealed []byte
-		if err := rows.Scan(&sealed); err != nil {
+		var enabled bool
+		var proxyID string
+		if err := rows.Scan(&sealed, &enabled, &proxyID); err != nil {
 			return nil, err
 		}
 		plain, err := credential.Open(s.key, sealed)
@@ -145,6 +140,7 @@ func (s *Store) ListAccounts() ([]credential.Credential, error) {
 		if err := json.Unmarshal(plain, &c); err != nil {
 			return nil, fmt.Errorf("decode stored account: %w", err)
 		}
+		c.Enabled, c.ProxyID = enabled, proxyID
 		accounts = append(accounts, c)
 	}
 	return accounts, rows.Err()
@@ -166,7 +162,9 @@ func (s *Store) UpdateAccountCredential(expected, refreshed credential.Credentia
 	}
 	defer tx.Rollback()
 	var sealedCurrent []byte
-	if err := tx.QueryRow("SELECT sealed_credential FROM accounts WHERE id=?", expected.ID).Scan(&sealedCurrent); err != nil {
+	var enabled bool
+	var proxyID string
+	if err := tx.QueryRow("SELECT sealed_credential,enabled,proxy_id FROM accounts WHERE id=?", expected.ID).Scan(&sealedCurrent, &enabled, &proxyID); err != nil {
 		return credential.Credential{}, err
 	}
 	currentJSON, err := credential.Open(s.key, sealedCurrent)
@@ -177,10 +175,11 @@ func (s *Store) UpdateAccountCredential(expected, refreshed credential.Credentia
 	if err := json.Unmarshal(currentJSON, &current); err != nil {
 		return credential.Credential{}, fmt.Errorf("decode stored account: %w", err)
 	}
+	current.Enabled, current.ProxyID = enabled, proxyID
 	if current.AccessToken != expected.AccessToken || current.RefreshToken != expected.RefreshToken {
 		return current, nil
 	}
-	refreshed.Enabled = current.Enabled
+	refreshed.Enabled, refreshed.ProxyID = current.Enabled, current.ProxyID
 	refreshed.Note = current.Note
 	refreshed.CreatedAt = current.CreatedAt
 	refreshed.UpdatedAt = time.Now().UTC()
@@ -205,7 +204,9 @@ func (s *Store) UpdateAccountCredential(expected, refreshed credential.Credentia
 
 func (s *Store) GetAccount(id string) (credential.Credential, error) {
 	var sealed []byte
-	if err := s.db.QueryRow("SELECT sealed_credential FROM accounts WHERE id=?", id).Scan(&sealed); err != nil {
+	var enabled bool
+	var proxyID string
+	if err := s.db.QueryRow("SELECT sealed_credential,enabled,proxy_id FROM accounts WHERE id=?", id).Scan(&sealed, &enabled, &proxyID); err != nil {
 		return credential.Credential{}, err
 	}
 	plain, err := credential.Open(s.key, sealed)
@@ -216,6 +217,7 @@ func (s *Store) GetAccount(id string) (credential.Credential, error) {
 	if err := json.Unmarshal(plain, &account); err != nil {
 		return credential.Credential{}, fmt.Errorf("decode stored account: %w", err)
 	}
+	account.Enabled, account.ProxyID = enabled, proxyID
 	return account, nil
 }
 

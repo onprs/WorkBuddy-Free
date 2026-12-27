@@ -25,23 +25,27 @@ type Login struct {
 
 type loginSession struct {
 	Login
-	state  string
-	client *http.Client
-	mu     sync.Mutex
+	state    string
+	client   *http.Client
+	mu       sync.Mutex
+	consumed bool
 }
 
 func (c *Client) StartLogin(ctx context.Context, region string) (Login, error) {
 	c.mu.Lock()
 	c.expireLoginsLocked(time.Now())
-	tooMany := len(c.logins) >= 64
-	c.mu.Unlock()
-	if tooMany {
+	if len(c.logins)+c.starting >= 64 {
+		c.mu.Unlock()
 		return Login{}, errors.New("too many pending OAuth sessions")
 	}
+	c.starting++
+	c.mu.Unlock()
+	defer func() { c.mu.Lock(); c.starting--; c.mu.Unlock() }()
 	base, err := c.base(region)
 	if err != nil {
 		return Login{}, err
 	}
+	// 国内 CLI profile 已通过真实授权验证。
 	platform := "CLI"
 	if region == "intl" {
 		platform = "workbuddy-ai"
@@ -50,13 +54,22 @@ func (c *Client) StartLogin(ctx context.Context, region string) (Login, error) {
 	if err != nil {
 		return Login{}, err
 	}
-	httpClient := &http.Client{Transport: c.HTTP.Transport, Jar: jar, Timeout: 30 * time.Second}
+	httpClient, err := c.httpClient(ctx)
+	if err != nil {
+		return Login{}, err
+	}
+	sessionClient := *httpClient
+	sessionClient.Jar = jar
+	sessionClient.Timeout = 30 * time.Second
 	body, err := json.Marshal(map[string]string{})
 	if err != nil {
 		return Login{}, err
 	}
 	endpoint := base + "/v2/plugin/auth/state?platform=" + url.QueryEscape(platform)
-	resp, err := httpClient.Do(mustRequest(ctx, http.MethodPost, endpoint, body, c.UA))
+	stateRequest := mustRequest(ctx, http.MethodPost, endpoint, body, loginUA(region))
+	stateRequest.Header.Set("X-Product", "SaaS")
+	stateRequest.Header.Set("X-Domain", mustHost(base))
+	resp, err := sessionClient.Do(stateRequest)
 	if err != nil {
 		return Login{}, err
 	}
@@ -88,7 +101,7 @@ func (c *Client) StartLogin(ctx context.Context, region string) (Login, error) {
 		ttl = 15 * time.Minute
 	}
 	login := Login{ID: base64.RawURLEncoding.EncodeToString(idRaw), Region: region, AuthURL: result.AuthURL, ExpiresAt: time.Now().Add(ttl)}
-	session := &loginSession{Login: login, state: result.State, client: httpClient}
+	session := &loginSession{Login: login, state: result.State, client: &sessionClient}
 	c.mu.Lock()
 	c.expireLoginsLocked(time.Now())
 	c.logins[login.ID] = session
@@ -105,6 +118,9 @@ func (c *Client) PollLogin(ctx context.Context, id string) (*credential.Credenti
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if session.consumed {
+		return nil, false, errors.New("OAuth session already consumed")
+	}
 	if time.Now().After(session.ExpiresAt) {
 		c.mu.Lock()
 		delete(c.logins, id)
@@ -116,7 +132,7 @@ func (c *Client) PollLogin(ctx context.Context, id string) (*credential.Credenti
 		return nil, false, err
 	}
 	endpoint := base + "/v2/plugin/auth/token?state=" + url.QueryEscape(session.state)
-	resp, err := session.client.Do(mustRequest(ctx, http.MethodGet, endpoint, nil, c.UA))
+	resp, err := session.client.Do(mustRequest(ctx, http.MethodGet, endpoint, nil, loginUA(session.Region)))
 	if err != nil {
 		return nil, false, err
 	}
@@ -152,14 +168,35 @@ func (c *Client) PollLogin(ctx context.Context, id string) (*credential.Credenti
 	accountURL := base + "/v2/plugin/login/account?state=" + url.QueryEscape(session.state)
 	accountRequest, _ := http.NewRequestWithContext(ctx, http.MethodGet, accountURL, nil)
 	accountRequest.Header.Set("Accept", "application/json")
-	accountRequest.Header.Set("User-Agent", c.UA)
+	accountRequest.Header.Set("User-Agent", loginUA(session.Region))
 	accountRequest.Header.Set("Authorization", "Bearer "+token.AccessToken)
-	if response, requestErr := session.client.Do(accountRequest); requestErr == nil {
-		if accountRaw, readErr := readJSONResponse(response); readErr == nil {
-			if accountData, _, _, decodeErr := decodeEnvelope(accountRaw); decodeErr == nil {
-				_ = json.Unmarshal(accountData, &account)
-			}
+	accountRequest.Header.Set("X-Product", "SaaS")
+	accountRequest.Header.Set("X-Domain", token.Domain)
+	if token.Domain == "" {
+		accountRequest.Header.Set("X-Domain", mustHost(base))
+	}
+	response, requestErr := session.client.Do(accountRequest)
+	if requestErr != nil {
+		return nil, false, requestErr
+	}
+	accountRaw, readErr := readJSONResponse(response)
+	if readErr != nil {
+		var upstream *UpstreamError
+		if errors.As(readErr, &upstream) && upstream.Code == 12151 {
+			return nil, true, nil
 		}
+		return nil, false, readErr
+	}
+	accountData, _, _, decodeErr := decodeEnvelope(accountRaw)
+	if decodeErr != nil {
+		var upstream *UpstreamError
+		if errors.As(decodeErr, &upstream) && upstream.Code == 12151 {
+			return nil, true, nil
+		}
+		return nil, false, decodeErr
+	}
+	if err := json.Unmarshal(accountData, &account); err != nil || account.UID == "" {
+		return nil, false, errors.New("upstream returned an invalid account response")
 	}
 	credentialValue := credential.Credential{
 		Region:       session.Region,
@@ -182,6 +219,7 @@ func (c *Client) PollLogin(ctx context.Context, id string) (*credential.Credenti
 	if len(parsed) != 1 || parsed[0].Credential == nil {
 		return nil, false, errors.New("upstream credential could not be normalized")
 	}
+	session.consumed = true
 	c.mu.Lock()
 	delete(c.logins, id)
 	c.mu.Unlock()
@@ -207,11 +245,20 @@ func (c *Client) Refresh(ctx context.Context, old credential.Credential) (creden
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
-	request.Header.Set("User-Agent", c.UA)
+	request.Header.Set("User-Agent", loginUA(old.Region))
 	request.Header.Set("X-Refresh-Token", old.RefreshToken)
 	request.Header.Set("X-Auth-Refresh-Source", "plugin")
+	request.Header.Set("X-Product", "SaaS")
 	if old.Domain != "" {
 		request.Header.Set("X-Domain", old.Domain)
+	} else {
+		request.Header.Set("X-Domain", mustHost(base))
+	}
+	if old.Region == "intl" {
+		request.Header.Set("X-Product", "SaaS")
+		request.Header.Set("X-IDE-Type", "WorkBuddy")
+		request.Header.Set("X-IDE-Name", "WorkBuddy")
+		request.Header.Set("X-IDE-Version", "5.8.3")
 	}
 	if old.UID != "" {
 		request.Header.Set("X-User-Id", old.UID)
@@ -219,7 +266,11 @@ func (c *Client) Refresh(ctx context.Context, old credential.Credential) (creden
 	if old.EnterpriseID != "" {
 		request.Header.Set("X-Enterprise-Id", old.EnterpriseID)
 	}
-	resp, err := c.HTTP.Do(request)
+	httpClient, err := c.httpClient(ctx)
+	if err != nil {
+		return credential.Credential{}, err
+	}
+	resp, err := httpClient.Do(request)
 	if err != nil {
 		return credential.Credential{}, err
 	}
@@ -253,6 +304,21 @@ func (c *Client) Refresh(ctx context.Context, old credential.Credential) (creden
 	}
 	updated.UpdatedAt = time.Now().UTC()
 	return updated, nil
+}
+
+func loginUA(region string) string {
+	if region == "intl" {
+		return userAgentIntl
+	}
+	return userAgentCN
+}
+
+func mustHost(base string) string {
+	parsed, err := url.Parse(base)
+	if err != nil {
+		return ""
+	}
+	return parsed.Host
 }
 
 func mustRequest(ctx context.Context, method, endpoint string, body []byte, ua string) *http.Request {

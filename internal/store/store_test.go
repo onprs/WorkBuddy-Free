@@ -26,8 +26,12 @@ func TestEncryptedAccountAndSingleAccountBoundary(t *testing.T) {
 	if err != nil || len(loaded) != 1 || loaded[0].AccessToken != first.AccessToken {
 		t.Fatalf("load account = %#v, %v", loaded, err)
 	}
-	if err := s.SaveAccount(credential.Credential{ID: "cn:two", Region: "cn", UID: "two", AccessToken: "secret-access-token-2", Enabled: true}); err != ErrAccountExists {
-		t.Fatalf("second account error = %v", err)
+	if err := s.SaveAccount(credential.Credential{ID: "cn:two", Region: "cn", UID: "two", AccessToken: "secret-access-token-2", Enabled: true}); err != nil {
+		t.Fatalf("second account save: %v", err)
+	}
+	accounts, err := s.ListAccounts()
+	if err != nil || len(accounts) != 2 {
+		t.Fatalf("multi-account list = %#v, %v", accounts, err)
 	}
 	dbBytes, err := os.ReadFile(filepath.Join(dir, "gateway.db"))
 	if err == nil && bytes.Contains(dbBytes, []byte(first.AccessToken)) {
@@ -36,8 +40,9 @@ func TestEncryptedAccountAndSingleAccountBoundary(t *testing.T) {
 	if err := s.DeleteAccount(first.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveAccount(credential.Credential{ID: "cn:two", Region: "cn", UID: "two", AccessToken: "secret-access-token-2", Enabled: true}); err != nil {
-		t.Fatalf("replace after delete: %v", err)
+	accounts, err = s.ListAccounts()
+	if err != nil || len(accounts) != 1 || accounts[0].ID != "cn:two" {
+		t.Fatalf("after delete = %#v, %v", accounts, err)
 	}
 }
 

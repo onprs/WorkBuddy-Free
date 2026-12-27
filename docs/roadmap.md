@@ -21,39 +21,49 @@
 - [x] 运行 `go test ./...`、`go vet ./...`、`go test -race ./...`；空账号双端口 HTTP 冒烟通过。
 - [x] README 提供公开用户可执行配置与运行步骤，并记录中国区真实验收结果及剩余未验证范围。
 
-**验收边界：**Mock 与空账号运行验证了异常路径；2026-12-27 已通过中国区浏览器 OAuth 接入真实账号，并完成模型目录、`qwen4-max` Chat 非流式、SSE、Tool Calling 和固定工具结果多轮回传。首次目录请求的 HTTP 400 / `code=12403` 已通过参考协议头和第二端点回退修复。国际区域、其他账号、长期兼容性和额度口径仍未验证；强制函数对象 `tool_choice` 明确不支持。临时凭据保存在独立权限受限数据目录，未进入仓库；当前只支持单账号，WebUI 和多账号调度属于后续阶段。
+**验收边界：**中国区单账号于 2026-12-27 完成真实 OAuth、动态目录、qwen4-max Chat、SSE、Tool Calling 和固定 tool result 多轮回传。初始目录 HTTP 400 / `code=12403` 已由已核对的客户端头和个人模型目录回退修复。国际区已有 profile、OAuth/目录 Mock 与独立 cookie jar，真实授权/Chat 尚待用户在管理控制台自行完成。跨账号调度、控制台、Responses/Messages、额度、代理、统计和双架构构建已有实现及 Mock 检查；未运行 Docker 镜像构建或长时间压测。强制函数对象 `tool_choice` 和 Anthropic `count_tokens` 明确不支持。
 
-## Phase 2：WebUI 与服务器部署
+## Phase 2：WebUI 与服务器部署 — 实现完成
 
-- [ ] Vue 3 / TypeScript / Vite / Naive UI，`go:embed` 嵌入生产静态资源。
-- [ ] 一次性管理员初始化与会话认证；管理 API 与 API Key 独立。
-- [ ] 账号表格、搜索/状态、JSON 文件拖放/文本/数组导入预览，逐条结果和去重。
-- [ ] 凭据敏感导出二次确认；批量启用/禁用/删除。
-- [ ] Dockerfile、Docker Compose、`/data` 持久卷、非 root、健康检查、环回端口默认绑定。
-- [ ] Linux amd64/arm64 单二进制构建和实际页面检查。
+- [x] Vue 3 / TypeScript / Vite / Naive UI 中文控制台，浅/深主题、紧凑表格、响应式导航。
+- [x] `go:embed` 静态资源仅服务 GET/HEAD；未匹配路径不回退到 SPA。
+- [x] bcrypt 管理员一次性初始化与会话认证；API Key 独立且仅存 hash。
+- [x] 账号表、搜索/状态、拖放/文本/数组 JSON 导入预览、逐条结果和重复账号更新。
+- [x] 凭据导出需管理员密码再确认；批量启停、检查、刷新、查询额度与删除。
+- [x] Dockerfile、Compose、`/data` 持久卷、非 root、健康检查、环回端口默认绑定。
+- [x] Linux amd64/arm64 单二进制交叉构建通过；初始化页及 6 个管理页面已在 Chromium 检查。
 
-## Phase 3：账号调度
+`docker compose config --quiet`、Docker 多阶段镜像构建、非 root 容器 health、一次性管理员 setup、API Key 创建和空账号模型 API 的 503 失败行为均已实测。
 
-- [ ] Refresh 生命周期、401 重新授权状态及 keyed single-flight。
-- [ ] 多账号 Round Robin/Least Connections、会话粘性、账号并发限制。
-- [ ] 错误分类、按 Retry-After 的速率限制、额度耗尽、健康检查与模型筛选。
-- [ ] 仅对尚未向客户端写流的请求作安全的有限重试；禁止流中重放。
-- [ ] 额度查询和出站代理在公开接口可验证后再实现。
+## Phase 3：账号调度 — 实现完成
 
-## Phase 4：协议兼容
+- [x] 多账号 Round Robin / Least Connections、opaque session sticky、全局/单账号并发和每账号目录并发上限。
+- [x] keyed 单飞 refresh、过期处理、401 仅在下游写流之前有限重试。
+- [x] 上游 401/402/429/503 分状态记录；Retry-After 支持秒和 HTTP-date。已发流请求不重放。
+- [x] 模型授权筛选、账号 status/cooldown、账号级/全局代理配置和热更新。
+- [x] 只读 quota summary 返回实际可解析字段；没有契约/字段时留空或返回明确错误。
 
-- [ ] Responses API 请求/响应与事件映射。
-- [ ] Anthropic Messages、Tool Use/Tool Result、count_tokens（仅上游真实支持时）。
-- [ ] Reasoning、reasoning_effort、多模态、长上下文和模型能力元数据。
-- [ ] 每个新增映射和不支持场景由 schema fixture、Mock 和兼容测试覆盖。
+Quota 契约仅有固定提交的第三方源码证据，不是腾讯官方发布契约；国际区没有真实授权账号验收。
 
-## Phase 5：可观测性与完善
+## Phase 4：协议兼容 — 基础协议适配完成
 
-- [ ] 请求日志与筛选、用量与仪表盘、retention 自动清理。
-- [ ] 受控性能 benchmark：额外延迟、空闲内存与并发性能。
-- [ ] 异常与安全检查、CI、构建矩阵、Release 自动化。
-- [ ] 真实授权环境的脱敏兼容记录；不得将 Mock 结果描述为真实上游验收。
+- [x] Responses API 文本/工具输入输出与 SSE 事件映射。
+- [x] Anthropic Messages 文本、Tool Use/Tool Result、流式事件转换。
+- [x] 不可保真的原生 feature 和非文本能力明确拒绝；`count_tokens` 因上游无可验证 API 保留 `501`。
+- [x] 单元测试覆盖转译、错误、事件顺序和多工具分片。
+- [ ] 扩展多模型 reasoning、不同真实上游能力和跨区域兼容矩阵。
 
-## 依赖与停止条件
+Anthropic 不伪造 signed thinking block 或 input token count。Responses/Anthropic 的本地测试验证适配语义，不取代每个区域的真实模型测试。
 
-Phase 1/2 的 API 与 Mock 开发不依赖真实账号。真实上游 OAuth、地区兼容、模型目录和 tool behavior 只有拿到合法授权账号后才能验证；没有凭据不阻断本地实现，但会在说明中保留“未真实环境验证”标记。所有阶段不得引入账号注册、签到/活跃伪造、平台风控绕过、额度规避、账号交易或公开代运营功能。
+## Phase 5：可观测性与完善 — 基础实现完成
+
+- [x] 脱敏异步请求日志、条件字段 usage、TTFT、账号/模型/状态/时间筛选、统计与 dashboard。
+- [x] 有界日志队列、按设置 retention 清理、持久化账号累计用量与重复 ID 去重。
+- [x] 基础 benchmark、异常和 race 测试及 CI 双架构 / Release 工作流。
+- [x] `go test -run '^$' -bench 'Benchmark(AggregateSSE|AcquireRoundRobin32Accounts)$' -benchmem` 单次微基准；结果见本机验证记录，非长期压测。
+- [x] 中国区真实模型目录、qwen4-max Chat、SSE、Tool Calling 和固定工具结果多轮验收。
+- [ ] 真实国际账号 OAuth/目录/Chat 验收、长期 soak test 和更多模型/账号矩阵。Docker 镜像构建和单次运行冒烟已完成。
+
+## 依赖与待办
+
+下一项真实上游工作是国际账号授权验收：用户在已打开的管理控制台选择“国际区”，到 `www.workbuddy.ai` 自行登录/授权，返回控制台点击“检查授权结果”。尚未收到国际授权成功前不得将其标记为实机通过。长期服务 soak test 和更多模型/账号矩阵仍需单独验证。所有阶段不得引入账号注册、签到/活跃伪造、平台风控绕过、额度规避、账号交易或公开代运营功能。

@@ -5,11 +5,11 @@
 | 下游入口 | Phase 1 行为 | 未支持时行为 |
 |---|---|---|
 | `GET /health` | 管理端健康与版本状态；账号可为空 | N/A |
-| `GET /v1/models` | 从已授权账号读取实时目录并短期缓存 | 未授权/目录不可用且无缓存时返回结构化错误，不提供硬编码目录 |
-| `POST /v1/chat/completions` | OpenAI Chat JSON；上游 SSE；下游 `stream=true` 逐帧转发，`stream=false` 聚合 | 不支持参数/内容块明确返回 400 或 501 |
-| `POST /v1/responses` | 不在 Phase 1 内 | 404/501，不能返回 Chat 形状伪装成功 |
-| `POST /v1/messages` | 不在 Phase 1 内 | 404/501，不能返回 OpenAI 形状伪装成功 |
-| `POST /v1/messages/count_tokens` | 不在 Phase 1 内 | 明确未实现；禁止估算 token |
+| `GET /v1/models` | 合并各活动账号真实目录；模型别名/启停、过期缓存、模型权限筛选 | 无目录时返回结构化错误；不提供硬编码模型 |
+| `POST /v1/chat/completions` | OpenAI Chat JSON；SSE 逐事件、非流聚合；并行 Tool Calling；请求/账号超时、限流和 usage | 未支持的多模态和强制函数 tool_choice 明确报错 |
+| `POST /v1/responses` | 文本 Responses、function tools、上下文工具回传和 Responses SSE | 上游不支持的参数、图像/内置工具等明确报错 |
+| `POST /v1/messages` | Anthropic 文本消息、Tool Use/Result、Anthropic SSE | 未签名 thinking、beta 和非文本块明确报错 |
+| `POST /v1/messages/count_tokens` | 不支持 | 501；禁止估算上游 token |
 
 API 服务默认要求 API Key。`GET /health`不要求模型 key，但位于管理 listener；管理端口与模型端口独立配置。
 
@@ -87,4 +87,4 @@ Tool Calling 依靠 Chat 原生字段：`tools`、`tool_choice`、`parallel_tool
 
 ## 实证限制
 
-2026-12-27 已在用户自行完成中国区 OAuth 的隔离实例中验证：模型目录 HTTP 200（20 项）、`qwen4-max` Chat 非流式 HTTP 200、SSE HTTP 200 且单个 `[DONE]`、字符串 `tool_choice:"required"` 产生 tool call，提交固定 tool result 后多轮 HTTP 200。`hy4std` 在 `max_tokens=16` 下曾以 `length` 结束且正文为空，说明模型思考/输出预算必须按模型选择；不能把一次模型结果推广到所有模型。上游不接受强制函数对象 `tool_choice`（实测业务码 `11101`），网关现在显式返回 `unsupported_feature`。Mock Server 仍用于覆盖粘帧、损坏帧、取消、刷新并发等难以安全构造的异常；国际区域、其他账号、额度口径和长期兼容性仍未验证。
+2026-12-27 已在用户自行完成中国区 OAuth 的隔离实例中验证：模型目录 HTTP 200（20 项）、`qwen4-max` Chat 非流式 HTTP 200、SSE HTTP 200 且单个 `[DONE]`、字符串 `tool_choice:"required"` 产生 tool call，提交固定 tool result 后多轮 HTTP 200。`hy4std` 在 `max_tokens=16` 下曾以 `length` 结束且正文为空，说明模型思考/输出预算必须按模型选择；不能把一次模型结果推广到所有模型。上游不接受强制函数对象 `tool_choice`（实测业务码 `11101`），网关现在显式返回 `unsupported_feature`。Mock Server 仍用于覆盖粘帧、损坏帧、取消、刷新并发等难以安全构造的异常；国际区的独立 profile/头部已有双区域 TLS Mock 验证，但尚未通过真实国际授权账号验证；其他账号、额度口径和长期兼容性仍需实际用户授权与后续实测。

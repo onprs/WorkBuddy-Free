@@ -27,6 +27,8 @@
 - 两份固定提交分别展示国内/国际 host、platform 与 UA 的不同版本；CangShui 的 profile 对照为国内 `copilot.tencent.com`/`CLI` 与国际 `www.workbuddy.ai`/`workbuddy-ai`。此处是参考源码事实，不等于已由平台正式发布的稳定 API。
 - [CangShui 的模型目录源码](https://github.com/CangShui/workbuddy-gateway/blob/f479538f542c1b2bb240b74d57eefdee12c3e969/models.go)读取 `/v3/config` 和 `/v2/enterprises/personal/models`，从 `models[]`抽取模型字段，缓存成功目录并在目录获取失败时保留缓存。其他参考实现存在静态模型清单，目录内容随版本变化，不能把其列表当作现时全集。
 - 公开的 [CodeBuddy HTTP API Beta 文档](https://www.workbuddy.cn/docs/cli/http-api)针对 CLI 的本地 HTTP API；其用途和账号 OAuth 转网关 API 不同，不能据此宣称本项目的上游反代接口得到官方支持。
+- **区域/OAuth 补充证据**：[LeenHawk/gproxy 的固定提交 `fcd921616a10528d06a2571f1ec84ed8ee3fa746` config.rs](https://github.com/LeenHawk/gproxy/blob/fcd921616a10528d06a2571f1ec84ed8ee3fa746/crates/gproxy-channel/src/channels/workbuddy/config.rs) 和 [oauth.rs](https://github.com/LeenHawk/gproxy/blob/fcd921616a10528d06a2571f1ec84ed8ee3fa746/crates/gproxy-channel/src/channels/workbuddy/oauth.rs) 为 OAuth host、platform 与请求头提供第三方源码证据。该实现记录 CN platform `workbuddy` 与本项目已真实成功的 CN platform `CLI` 存在版本/实现差异；本项目保留已实测通过的 `CLI`，Intl 使用该提交的 `workbuddy-ai`。这些是第三方实现观察，不等于官方 API 契约。
+- **额度补充证据**：[cpa-gate 固定提交 `4cba2d9c0e110f988e6d2b703657440f236d573d` 的 sync.mjs](https://github.com/xiaoran7/cpa-gate/blob/4cba2d9c0e110f988e6d2b703657440f236d573d/lib/upstream/sync.mjs) 和 [WorkBuddy integration 文档](https://github.com/xiaoran7/cpa-gate/blob/4cba2d9c0e110f988e6d2b703657440f236d573d/docs/workbuddy-integration.md)记载只读资源汇总端点 `/billing/meter/get-user-resource-summary` 及 `Packages[].CycleRemainCapacity/CycleTotalCapacity/CapacityUnit` 字段。未找到腾讯官方发布同等契约；网关不写额度、字段缺失时不造数，地区真实可用性仍待授权验证。
 - **本地真实账号初始探测（2026-12-27，国内 OAuth）**：设备流成功并持久化单账号；初始 `GET /v3/config` 使用 Authorization Bearer 和网关 UA，返回 HTTP 400 / `code=12403`。CangShui 固定提交的 `models.go` 同时明确列出 `/v3/config`、`/v2/enterprises/personal/models` 两个目录来源，并为国内 `/v3/config` 设置 CodeBuddy CLI UA、`X-Requested-With`、`X-Client-Version`、`X-Client-Platform`、`X-Client-Product`；随后按该证据补齐请求头和回退端点。原始 OAuth token、响应正文和 API key 均未写入文档或普通日志。
 - **本地真实协议验收（2026-12-27，国内 OAuth）**：同一授权账号在补充目录头和个人目录回退后，`GET /v1/models` 返回 HTTP 200、20 个账号可用模型。`qwen4-max` 非流式 Chat 返回 HTTP 200、正文 `OK`、真实 usage `27/12/39`；同模型 SSE 返回 HTTP 200、9 个 data 帧、一个 `[DONE]` 且无 error event。`tool_choice:"required"` 返回一个 `echo_value` tool call，随后提交固定 tool result 的多轮请求返回 HTTP 200、finish `stop`。强制函数对象形式由网关明确拒绝为 `400 unsupported_feature`，因为上游对该形状返回 `11101`。测试没有执行外部工具；原始 OAuth token、响应正文和 API key 只存在于权限受限临时目录，未写入文档或普通日志。
 
@@ -39,6 +41,10 @@
 - `reasoning_content` 在参考 SSE 样例中出现，但上游支持范围/计费字段与地区差异需要凭真实授权样本确认。MVP 对其进行可选透传，不声称具有跨模型 reasoning 保证。
 
 ## 持久化、账号与调度
+
+### 国际代理与传输
+
+`internal/transport` 按 proxy ID 复用 HTTP Transport；允许 direct、环境默认、HTTP(S) 与 SOCKS5/socks5h，禁止 transport 跟随重定向以阻止带凭据请求转向未知主机。`Proxy URL` 在 SQLite 中 AES-GCM 密封，管理 DTO 掩码用户名/密码。这里尚未测长期连接池上限与线上代理供应商兼容性。
 
 - EchoPing07 把上游账号 token 文件存放在数据目录，而 SQLite 保存 API key、请求日志和账号池状态等元数据；其账号文件模式与本项目期望的加密数据库方案不同。具体参见固定提交的 [`store.go`](https://github.com/EchoPing07/Buddy-2API-Go/blob/7d52a1c1dfa969bb4f6752fa75c7807dde9b76bc/internal/store/store.go) 和 [`accounts.go`](https://github.com/EchoPing07/Buddy-2API-Go/blob/7d52a1c1dfa969bb4f6752fa75c7807dde9b76bc/internal/auth/accounts.go)。
 - EchoPing 的导入包标明 format/version、支持批量逐条处理并以 UID 去重；账号调度支持区域过滤、模型冷却和 session 粘性。账号调度和重试策略复杂度高于 Phase 1 单账号闭环，本项目不直接照搬。
@@ -72,7 +78,7 @@ Manager 的账号页、仪表盘与统计页把取数失败和空结果拆开；
 - Chat 对 tool choice、并行调用、`stream_options.include_usage`、reasoning 字段、多模态、max output 和消息内容块的全面支持；本次仅验证了 `qwen4-max` 的普通 Chat、SSE、字符串 `tool_choice:"required"` 和一轮工具结果回传。
 - 上游 SSE 是否有 `event:`、空行之外心跳、CRLF、跨行 data、粘帧和末尾 usage 变体。
 - 凭据刷新是否轮换 refresh token、何种 401 可恢复、并发刷新冲突语义。
-- 国际版是否可用与国内相同的模型端点/目录；模型 ID 和能力不断变更。
+- 国际区 OAuth、模型端点、模型目录和 Chat 的真实账号兼容性；其中 `workbuddy-ai` / `www.workbuddy.ai` 目前只有第三方源码和 TLS Mock 证据，真实 OAuth 成功待用户登录验证。
 - 其他真实账号请求、额度统计和连接池性能；本次仅观察到 `qwen4-max` 的单次真实请求 usage 与网关日志 TTFT，未做性能基准。
 
 国内账号的上述一次实机结果仅证明该账号、该时间点和该客户端请求形状；国际区域、其他账号、模型能力漂移、额度口径和上游官方稳定性仍不能标注为全面验证。

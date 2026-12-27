@@ -1,0 +1,32 @@
+services:
+  workbuddy:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+    ports:
+      - "${WG_HOST_ADMIN_ADDR:-127.0.0.1:8080}:8080"
+      - "${WG_HOST_API_ADDR:-127.0.0.1:8081}:8081"
+    environment:
+      WG_ADMIN_ADDR: 0.0.0.0:8080
+      WG_API_ADDR: 0.0.0.0:8081
+      WG_DATA_DIR: /data
+      WG_ADMIN_KEY: ${WG_ADMIN_KEY:-}
+      WG_API_KEY: ${WG_API_KEY:-}
+      WG_ADMIN_COOKIE_SECURE: ${WG_ADMIN_COOKIE_SECURE:-false}
+    volumes:
+      - workbuddy-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  workbuddy-data:

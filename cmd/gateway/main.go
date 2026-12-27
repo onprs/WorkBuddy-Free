@@ -13,10 +13,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/onprs/workbuddy-free/internal/adminauth"
 	"github.com/onprs/workbuddy-free/internal/api"
 	"github.com/onprs/workbuddy-free/internal/config"
 	"github.com/onprs/workbuddy-free/internal/gate"
 	"github.com/onprs/workbuddy-free/internal/provider"
+	"github.com/onprs/workbuddy-free/internal/stats"
 	"github.com/onprs/workbuddy-free/internal/store"
 )
 
@@ -40,18 +42,18 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer database.Close()
-
 	upstream := provider.New(cfg.UpstreamTimeout)
 	gateway := gate.New(database, upstream, logger)
-	service := &api.Server{Store: database, Gateway: gateway, Provider: upstream, AdminKey: cfg.AdminKey, APIKey: cfg.APIKey, Version: version}
-	management := &http.Server{
-		Addr: cfg.AdminAddr, Handler: service.ManagementHandler(), ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20,
+	if err := gateway.LoadConfiguration(context.Background()); err != nil {
+		return fmt.Errorf("load gateway configuration: %w", err)
 	}
-	modelAPI := &http.Server{
-		Addr: cfg.APIAddr, Handler: service.APIHandler(), ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20,
-	}
+	admin := adminauth.New(database, cfg.AdminKey, cfg.AdminSecureCookie)
+	recorder := stats.New(database, logger, func() int { return gateway.Settings().LogRetentionDays })
+	gateway.Record = recorder.Record
+	defer recorder.Close()
+	service := &api.Server{Store: database, Gateway: gateway, Provider: upstream, Auth: admin, APIKey: cfg.APIKey, Version: version}
+	management := &http.Server{Addr: cfg.AdminAddr, Handler: service.ManagementHandler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20}
+	modelAPI := &http.Server{Addr: cfg.APIAddr, Handler: service.APIHandler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20}
 	managementListener, err := net.Listen("tcp", cfg.AdminAddr)
 	if err != nil {
 		return fmt.Errorf("listen on management address: %w", err)
@@ -61,38 +63,38 @@ func run(logger *slog.Logger) error {
 		_ = managementListener.Close()
 		return fmt.Errorf("listen on model API address: %w", err)
 	}
-	accounts, err := database.ListAccounts()
+	accountCount, err := database.AccountCount(context.Background())
 	if err != nil {
 		_ = managementListener.Close()
 		_ = apiListener.Close()
 		return fmt.Errorf("read account count: %w", err)
 	}
-	adminKeyFile := cfg.AdminKeyFile
-	if adminKeyFile == "" {
-		adminKeyFile = "environment variable WG_ADMIN_KEY"
+	bootstrap := "环境变量 WG_ADMIN_KEY"
+	if cfg.AdminKeyFile != "" {
+		bootstrap = cfg.AdminKeyFile
 	}
-	logger.Info("gateway_started", "version", version, "management_api", "http://"+cfg.AdminAddr,
-		"api_base_url", "http://"+cfg.APIAddr+"/v1", "data_dir", cfg.DataDir,
-		"admin_initialization", adminKeyFile, "account_count", len(accounts))
-
+	logger.Info("gateway_started", "version", version, "management_api", "http://"+cfg.AdminAddr, "api_base_url", "http://"+cfg.APIAddr+"/v1", "data_dir", cfg.DataDir, "admin_initialization", bootstrap, "account_count", accountCount)
+	maintenanceCtx, cancelMaintenance := context.WithCancel(context.Background())
+	go gateway.RunMaintenance(maintenanceCtx)
 	errorsChannel := make(chan error, 2)
 	go func() { errorsChannel <- management.Serve(managementListener) }()
 	go func() { errorsChannel <- modelAPI.Serve(apiListener) }()
-
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(stop)
 	select {
 	case <-stop:
-	case err := <-errorsChannel:
-		if !errors.Is(err, http.ErrServerClosed) {
+	case serveErr := <-errorsChannel:
+		if !errors.Is(serveErr, http.ErrServerClosed) {
+			cancelMaintenance()
 			_ = managementListener.Close()
 			_ = apiListener.Close()
-			return err
+			return serveErr
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
+	cancelMaintenance()
 	managementErr := management.Shutdown(ctx)
 	apiErr := modelAPI.Shutdown(ctx)
 	if managementErr != nil {

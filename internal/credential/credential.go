@@ -29,6 +29,7 @@ type Credential struct {
 	RefreshToken string    `json:"refresh_token,omitempty"`
 	ExpiresAt    int64     `json:"expires_at,omitempty"`
 	Note         string    `json:"note,omitempty"`
+	ProxyID      string    `json:"proxy_id,omitempty"`
 	Enabled      bool      `json:"enabled"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
@@ -46,6 +47,7 @@ type Metadata struct {
 	ExpiresAt    int64     `json:"expires_at,omitempty"`
 	Enabled      bool      `json:"enabled"`
 	Note         string    `json:"note,omitempty"`
+	ProxyID      string    `json:"proxy_id,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
 }
@@ -54,7 +56,7 @@ func (c Credential) Public() Metadata {
 	return Metadata{ID: c.ID, Region: c.Region, UID: c.UID, EnterpriseID: c.EnterpriseID,
 		Nickname: c.Nickname, Domain: c.Domain, AccessToken: mask(c.AccessToken),
 		HasRefresh: c.RefreshToken != "", ExpiresAt: c.ExpiresAt, Enabled: c.Enabled,
-		Note: c.Note, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt}
+		Note: c.Note, ProxyID: c.ProxyID, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt}
 }
 
 func mask(token string) string {
@@ -246,7 +248,7 @@ func normalizeRegion(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "cn", "china", "internal", "www.codebuddy.cn", "copilot.tencent.com":
 		return "cn"
-	case "intl", "global", "international", "www.codebuddy.ai":
+	case "intl", "global", "international", "www.codebuddy.ai", "www.workbuddy.ai":
 		return "intl"
 	default:
 		return ""
@@ -261,7 +263,7 @@ func inferRegion(domain string) string {
 	if domain == "copilot.tencent.com" || strings.HasSuffix(domain, ".codebuddy.cn") {
 		return "cn"
 	}
-	if domain == "www.codebuddy.ai" || strings.HasSuffix(domain, ".codebuddy.ai") {
+	if domain == "www.codebuddy.ai" || strings.HasSuffix(domain, ".codebuddy.ai") || domain == "workbuddy.ai" || strings.HasSuffix(domain, ".workbuddy.ai") {
 		return "intl"
 	}
 	return ""

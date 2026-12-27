@@ -2,9 +2,9 @@
 
 ## 目标与范围
 
-Phase 1 提供一个可本地/服务器运行的单进程网关：授权凭据导入或浏览器 OAuth、加密持久化、模型目录、OpenAI Chat Completions（流式及聚合）、Tool Calling 与 API Key 鉴权。管理 API 和模型 API 独立监听。无账号时仍启动，并对模型请求返回可诊断的无账号错误。
+当前集成版本提供双 listener 的单进程网关：OAuth/JSON 凭据、多账号加密存储、独立管理员 bcrypt 会话、模型 API keys、动态账号模型目录、账号状态、Round Robin/Least Connections、sticky session、并发/限流/refresh、Chat Completions、Responses、Anthropic Messages、代理、只读额度、请求日志与中文 WebUI。容器/纯 Go Linux amd64/arm64 构建已完成。
 
-Phase 1 没有 Vue 管理页面；管理 API 可由本机工具调用。WebUI、管理员登录初始化向导、账号表格、调度器、Responses/Messages、多账号重试、额度/请求统计以及容器发布在后续阶段。接口必须明确标出尚未实现的能力，不返回假成功数据。
+没有成功的真实上游证据时，API 明确失败，不返回静态模型清单或估算 token；不支持的多模态/内置工具/Anthropic count_tokens、强制函数对象 tool_choice 直接拒绝。国际区域目前只有 profile 和 TLS Mock 验证，需要用户在管理界面完成国际 OAuth 后再实测。
 
 ## 运行拓扑
 
@@ -24,20 +24,15 @@ flowchart LR
 ## 模块职责
 
 ```text
-cmd/gateway/       配置装载、依赖组合、监听器与优雅退出
-internal/config/   环境变量、路径、监听地址和超时
-internal/account/  Credential 类型、导入识别、密封与刷新合并
-internal/database/ SQL schema 与 SQLite 连接
-internal/store/    account 和 api_key 持久化
-internal/provider/ 上游区域 profile、OAuth、刷新、模型目录和 Chat HTTP
-internal/scheduler/Phase 3 调度；Phase 1 暂无多账号策略
-internal/gateway/  下游 Chat 校验、SSE 转发和非流式聚合
-internal/handler/  health、管理 JSON API、模型 API
-internal/middleware/Request ID、API Key 验证及安全访问日志
-web/               Phase 2 Vue 3 / TypeScript / Vite / Naive UI
+internal/adminauth/ 单管理员初始化、bcrypt 密码、CSRF 防护、限流和 HttpOnly 会话
+internal/scheduler/ 有界 round-robin/least-connections、sticky session 与并发控制
+internal/stats/    有界异步批量日志记录及保留清理
+internal/protocol/ Responses/Anthropic 与 OpenAI 的纯结构映射
+internal/transport/按 proxy ID 复用的 HTTP/SOCKS 出站 Transport
+web/               Vue 3/TS/Vite/Naive UI 静态控制台
 ```
 
-`main.go` 只负责装配服务、生命周期和依赖，不包含协议转换或 SQL 业务。上游类型不直接暴露为下游 JSON contract；数据库访问不执行网络调用。
+`main.go` 负责配置与生命周期组装；协议包与 HTTP handler 分离；SQLite I/O 不持有事务执行上游网络请求。
 
 ## 凭据和 API Key
 
@@ -51,7 +46,7 @@ web/               Phase 2 Vue 3 / TypeScript / Vite / Naive UI
 
 新 key 使用 CSPRNG 生成，数据库只存 SHA-256 hash、短 prefix、备注、启用标志与时间。创建响应一次性返回原 key。启动时拒绝管理秘密与模型 API key 配置为同一值。鉴权支持 `Authorization: Bearer` 和 OpenAI 常用 `x-api-key`；拒绝空 key、重复冲突和 disabled key，比较用恒定时间。Token 不进访问日志。
 
-首次启动生成独立管理初始化凭据，保存到私有权限文件而非固定默认密码；启动日志只打印文件位置，不打印秘密。后续 WebUI 初始化流程会将该凭据交换为管理员密码/会话。Phase 1 的 management API 使用该凭据，环境变量可覆盖。管理接口只能通过管理员端口访问，线上默认 loopback，外部接入需由受信反向代理终止 TLS。
+首次启动生成独立管理初始化凭据，保存到私有权限文件而非固定默认密码；启动日志只打印文件位置，不打印秘密。WebUI 首次初始化将其交换为 bcrypt 管理员密码和内存会话；数据库中的管理员初始化状态会令 bootstrap token 后续失效。`WG_ADMIN_COOKIE_SECURE=true` 用于 TLS 反向代理，cookie 为 HttpOnly/SameSite=Strict。管理接口只能通过管理员端口访问，线上默认 loopback，外部接入需由受信反向代理终止 TLS。
 
 ## 数据库和网络
 
