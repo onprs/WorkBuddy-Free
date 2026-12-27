@@ -52,13 +52,14 @@ func TestRefreshUpdateDoesNotOverwriteReimportedCredentialOrResurrectDeletedOne(
 		t.Fatal(err)
 	}
 	defer s.Close()
-	original := credential.Credential{ID: "cn:user", Region: "cn", UID: "user", AccessToken: "original-access", RefreshToken: "original-refresh", Note: "keep this note", Enabled: true}
+	original := credential.Credential{ID: "cn:user", Region: "cn", UID: "user", AccessToken: "original-access", RefreshToken: "original-refresh", DeviceToken: "v3:stored-device-token", Note: "keep this note", Enabled: true}
 	if err := s.SaveAccount(original); err != nil {
 		t.Fatal(err)
 	}
 	reimported := original
 	reimported.AccessToken = "newly-imported-access"
 	reimported.RefreshToken = "newly-imported-refresh"
+	reimported.DeviceToken = ""
 	if err := s.SaveAccount(reimported); err != nil {
 		t.Fatal(err)
 	}
@@ -70,6 +71,9 @@ func TestRefreshUpdateDoesNotOverwriteReimportedCredentialOrResurrectDeletedOne(
 	}
 	if current.Note != original.Note {
 		t.Fatalf("account note was lost: %#v", current)
+	}
+	if current.DeviceToken != original.DeviceToken {
+		t.Fatalf("stored device token was lost on reimport: %#v", current)
 	}
 	if err := s.DeleteAccount(original.ID); err != nil {
 		t.Fatal(err)

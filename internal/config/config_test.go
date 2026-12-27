@@ -33,6 +33,28 @@ func TestLoadCreatesPrivateStableSecrets(t *testing.T) {
 	}
 }
 
+func TestLoadReadsAndValidatesIntlDeviceToken(t *testing.T) {
+	t.Setenv("WG_ADMIN_ADDR", "127.0.0.1:18080")
+	t.Setenv("WG_API_ADDR", "127.0.0.1:18081")
+	t.Setenv("WG_DATA_DIR", t.TempDir())
+	t.Setenv("WG_ADMIN_KEY", "")
+	t.Setenv("WG_API_KEY", "")
+	t.Setenv("WG_MASTER_KEY", "")
+	t.Setenv("WG_INTL_DEVICE_TOKEN", " v3:env-token ")
+	t.Setenv("WG_INTL_DEVICE_TOKEN_FILE", "/tmp/device-token.txt")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IntlDeviceToken != "v3:env-token" || cfg.IntlDeviceTokenFile != "/tmp/device-token.txt" {
+		t.Fatalf("device token config = %q / %q", cfg.IntlDeviceToken, cfg.IntlDeviceTokenFile)
+	}
+	t.Setenv("WG_INTL_DEVICE_TOKEN", "v3:bad\ntoken")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid intl device token accepted")
+	}
+}
+
 func TestLoadRejectsSharedAdminAndModelKey(t *testing.T) {
 	t.Setenv("WG_ADMIN_ADDR", "127.0.0.1:18080")
 	t.Setenv("WG_API_ADDR", "127.0.0.1:18081")

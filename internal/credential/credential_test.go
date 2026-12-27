@@ -53,6 +53,37 @@ func TestParseBatchJWTMetadata(t *testing.T) {
 	}
 }
 
+func TestParseBatchDeviceToken(t *testing.T) {
+	const token = "v3:device-secret-token-123"
+	for _, input := range []string{
+		`{"accessToken":"access-123456789","uid":"u1","deviceToken":"` + token + `"}`,
+		`{"access_token":"access-123456789","uid":"u2","auth":{"device_token":"` + token + `"}}`,
+	} {
+		results := ParseBatch([]byte(input), "intl")
+		if len(results) != 1 || results[0].Credential == nil || results[0].Credential.DeviceToken != token {
+			t.Fatalf("device token not parsed: %#v", results)
+		}
+		meta := results[0].Credential.Public()
+		if !meta.HasDeviceToken {
+			t.Fatalf("public metadata missing device token flag: %#v", meta)
+		}
+		encoded, _ := json.Marshal(meta)
+		if strings.Contains(string(encoded), token) || strings.Contains(string(encoded), "device-secret") {
+			t.Fatalf("public metadata leaked device token: %s", encoded)
+		}
+	}
+	for _, bad := range []string{
+		`{"accessToken":"access-123456789","deviceToken":"v3:bad\ntoken"}`,
+		`{"accessToken":"access-123456789","deviceToken":"v3:bad token"}`,
+		`{"accessToken":"access-123456789","deviceToken":"` + token + strings.Repeat("a", MaxDeviceTokenBytes) + `"}`,
+	} {
+		results := ParseBatch([]byte(bad), "intl")
+		if len(results) != 1 || results[0].Credential != nil || results[0].Error == "" {
+			t.Fatalf("invalid device token was accepted: %#v", results)
+		}
+	}
+}
+
 func TestPublicMetadataMasksSecrets(t *testing.T) {
 	meta := (Credential{AccessToken: "1234567890abcdef", RefreshToken: "refresh"}).Public()
 	if meta.AccessToken == "1234567890abcdef" || strings.Contains(meta.AccessToken, "refresh") || !meta.HasRefresh {

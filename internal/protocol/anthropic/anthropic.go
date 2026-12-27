@@ -20,6 +20,8 @@ func Parse(body []byte) ([]byte, bool, error) {
 		System        json.RawMessage   `json:"system"`
 		MaxTokens     int               `json:"max_tokens"`
 		Stream        bool              `json:"stream"`
+		Temperature   *float64          `json:"temperature"`
+		TopP          *float64          `json:"top_p"`
 		StopSequences []string          `json:"stop_sequences"`
 		Tools         []json.RawMessage `json:"tools"`
 		ToolChoice    json.RawMessage   `json:"tool_choice"`
@@ -138,6 +140,12 @@ func Parse(body []byte) ([]byte, bool, error) {
 		}
 	}
 	out := map[string]any{"model": req.Model, "messages": messages, "max_tokens": req.MaxTokens, "stream": req.Stream}
+	if req.Temperature != nil {
+		out["temperature"] = *req.Temperature
+	}
+	if req.TopP != nil {
+		out["top_p"] = *req.TopP
+	}
 	if len(req.StopSequences) > 0 {
 		out["stop"] = req.StopSequences
 	}
@@ -157,7 +165,7 @@ func Parse(body []byte) ([]byte, bool, error) {
 		}
 		out["tools"] = tools
 	}
-	if len(req.ToolChoice) > 0 {
+	if len(req.ToolChoice) > 0 && !bytes.Equal(bytes.TrimSpace(req.ToolChoice), []byte("null")) {
 		choice, err := toolChoice(req.ToolChoice)
 		if err != nil {
 			return nil, false, errors.New(parseError)

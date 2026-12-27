@@ -57,9 +57,20 @@ OpenAI `GET /v1/models` 输出只包含上游实际提供的模型 ID 和实际�
 
 ## Chat 请求
 
-请求必须为 JSON object，`model` 非空，`messages` 非空 array，`stream` 为可选 bool。支持的消息字段与限制由 Phase 1 handler 校验；MVP 只保证常见文本消息、`system`/`developer`/`user`/`assistant` 和工具结果 `tool` 角色，工具声明和 assistant `tool_calls` 保留原结构。未知媒体类型、非文本多模态块或无法保真字段显式拒绝，不 silently drop。
+请求必须为 JSON object，`model` 非空，`messages` 非空 array，`stream` 为可选 bool（兼容 `null` 作为 `false`）。支持的消息字段与限制由 handler 校验；保证常见文本消息、`system`/`developer`/`user`/`assistant` 和工具结果 `tool` 角色，工具声明和 assistant `tool_calls` 保留原结构。未知媒体类型、非文本多模态块或无法保真字段显式拒绝，不静默丢弃。
 
-暂不支持的请求参数不能被伪造为有效语义；Phase 1 先原样传递通过约束的上游字段，再靠 Mock Server 测试请求形状。除必要的 `stream=true` 适配（若实测上游要求流式）外，不主动重写 system prompt、身份文本、思考档位或 tool schema。真实上游是否接受非流式请求尚未确认；如果 Mock/真实样本证明上游必须 SSE，网关会只改顶层 `stream` 并保留原下游 stream 意图。
+发往上游 `/v2/chat/completions` 前，网关对三个协议入口（Chat Completions、Responses、Anthropic Messages）的统一出站正文做如下规范化：
+
+- 顶层固定设置 `stream: true`（上游拒绝非流式，返回 `11101`），由网关按客户端意图流式透传或本地聚合；缺失或为 `null` 的 `stream_options` 补 `{"include_usage":true}`，保留显式 `false`。
+- 角色与首条消息归一化：全部 `developer` 归一为 `system`；若首条消息不是 `system`，优先将后续首条 `system` 提升至首位，否则注入中立保底 `system`（`You are a helpful assistant.`）；连续前导纯文本 `system` 合并为单条 `system`。上游（尤其国际站）校验首条消息必须为 `system`，否则返回 HTTP 400 / `11128`。
+- 消息内容与工具序列规范化：纯文本内容块数组合并为字符串；`assistant` 缺失或为 `null` 的 `content` 归一为 `""`，删除空或 `null` 的 `tool_calls` 与 `reasoning_content`；合并相邻同轮并行 `tool_calls` `assistant` 消息（包括 Responses 并行 `function_call` 转换结果）。
+- 输出预算与可选字段规范化：`max_completion_tokens` 在无 `max_tokens` 时转为 `max_tokens`；客户端未声明输出预算且模型目录提供 `maxOutputTokens` 时补入该上限（不覆盖显式值，未知模型不猜测）；清理 `tools` 为空/null 时多余的 `tool_choice`/`parallel_tool_calls`，忽略为 `null` 的 `tool_choice` 及常见顶层 `null` 字段；清理无效 `reasoning_effort`（`""`/`"off"`/`"none"`/`null`），不主动注入思考档位。
+
+出站请求头按区域分离：
+
+- 中国区（`cn`）Chat 对齐已观察的 Linux CodeBuddy CLI 2.191.3 请求格式：gzip 压缩 JSON 正文并设置 `Content-Encoding: gzip`，携带 CLI 身份头（`User-Agent`、`X-Client-*`、`X-IDE-*`、`X-Agent-*`、`X-Codebuddy-Request`、`X-Private-Data`、`X-Requested-With`、`x-stainless-*`）、会话三联头（`X-Conversation-ID`、`X-Conversation-Request-ID`、`X-Conversation-Message-ID`）与追踪头（`X-Request-ID`、`X-Root-Request-ID`、`X-Trace-ID`、`traceparent`、`b3`、`X-B3-*`），企业账号同步发送 `X-Tenant-Id`，不发送 `Origin`/`Referer`/`X-Refresh-Token`/`X-Device-Token`/`X-No-*`。
+- 国际区（`intl`）Chat 使用 CLI 会话请求头（`CLI/2.143.1 CodeBuddy/2.143.1`、`X-Client-ID`、`X-Client-Version`、`Origin`/`Referer`、`X-Requested-With`、会话与追踪头、缺省字段 `X-No-*` 标记），发送未压缩 JSON，不混用 `/v3/config` 目录的桌面端 UA，也不发送 `X-Refresh-Token`。国际站 Chat 受 T-Sec TuringShield 渠道校验；网关按 `WG_INTL_DEVICE_TOKEN` → `WG_INTL_DEVICE_TOKEN_FILE`（热读，支持单文件或按 UID 目录）→ 凭据 `device_token`/`deviceToken` 的顺序解析用户合法提供的真实 `X-Device-Token`，有值时附加该头。令牌必须为单行可见 ASCII、上限 131072 字节；未提供，或按 UID 目录未匹配同账号文件且凭据也无令牌时省略该头（按 UID 目录不会读取其他账号或 `default` 文件），网关不生成或伪造设备令牌。
+- 两个区域均支持根据 `X-Session-ID`（或 `X-Conversation-ID`）与账号 ID 派生稳定的 `X-Conversation-ID` UUID；缺省时每次请求生成独立 UUID。原始 `X-Session-ID` 不转发给上游。以上请求头与正文约定基于第三方开源实现及实抓记录整理，不构成上游官方公开 API 契约。
 
 ## SSE
 
@@ -82,9 +93,11 @@ Tool Calling 依靠 Chat 原生字段：`tools`、`tool_choice`、`parallel_tool
 - disabled/unknown key：401，不透露 key 是否存在。
 - 没有启用 credential：503 `no_available_account`（管理 API 返回空列表是正常状态）。
 - unsupported content/parameter：400 `unsupported_feature`（本项目实现不完整时可 501）。
-- 上游 OAuth/模型目录/Chat 失败：502 或按可安全透传的 429/503 映射；Retry-After 可作为响应头保留。错误 body 限长，日志只记录状态和类别。
+- 上游 OAuth/模型目录/Chat 失败：502 或按可安全透传的 429/503 映射；Retry-After 可作为响应头保留。错误 body 限长，日志只记录状态和类别。上游业务码同时兼容数字和字符串解析：`400/11128` 映射为 `502 upstream_channel_verification`，`400/11115` 映射为 `400 context_length_exceeded`，`400/11158` 映射为 `400 upstream_model_not_in_plan`（账号套餐不包含该模型），`400/11166` 映射为 `400 upstream_model_offline`（模型已下线或不可用），`403/11140` 映射为 `502 upstream_account_restricted` 并标记该账号受限。
 - 客户端取消：结束 handler 并取消上游 context，不尝试 retry。
 
 ## 实证限制
 
-2026-12-27 已在用户自行完成中国区 OAuth 的隔离实例中验证：模型目录 HTTP 200（20 项）、`qwen4-max` Chat 非流式 HTTP 200、SSE HTTP 200 且单个 `[DONE]`、字符串 `tool_choice:"required"` 产生 tool call，提交固定 tool result 后多轮 HTTP 200。`hy4std` 在 `max_tokens=16` 下曾以 `length` 结束且正文为空，说明模型思考/输出预算必须按模型选择；不能把一次模型结果推广到所有模型。上游不接受强制函数对象 `tool_choice`（实测业务码 `11101`），网关现在显式返回 `unsupported_feature`。Mock Server 仍用于覆盖粘帧、损坏帧、取消、刷新并发等难以安全构造的异常；国际区的独立 profile/头部已有双区域 TLS Mock 验证，但尚未通过真实国际授权账号验证；其他账号、额度口径和长期兼容性仍需实际用户授权与后续实测。
+2026-12-27 国际区 OAuth 和目录请求曾通过（32 个模型）；真实 Chat 返回 HTTP 400、业务码 `11128`。排查确认原实现存在多项请求格式偏差：未保证首条 `system` 消息与 `developer` 角色归一化、将目录桌面 UA 错用于国际站 Chat、缺少会话与追踪请求头、未清理 `null`/空 `tools`/`max_completion_tokens`/并行 `function_call` 序列。上述修复已通过单元测试与双区域 TLS Mock 覆盖。另据多个第三方实现记录，`/v2/chat/completions` 受 T-Sec TuringShield 渠道校验，国际站部分渠道策略在缺少桌面原生 `X-Device-Token` 时仍可能返回 `11128`；网关已补充可选的真实设备令牌透传（来源见上文），不生成或伪造设备令牌。2026-12-28 已用真实国际站账号复测：OAuth 成功，模型目录 HTTP 200（32 个模型）；请求格式修正后无桌面端设备令牌的 `deepseek-v4.1-flash`、`auto`、`qwen4-max`、`glm-5.3` 非流式 Chat 均返回 HTTP 200、正文 `OK`，未再返回 `11128`；`hy4std` 在 32 输出预算下以 `length` 结束且正文为空，说明输出预算需按模型选择。`deepseek-v4.1-flash` SSE 返回 HTTP 200、4 个 data 帧、单个 `[DONE]` 且无 error event。测试环境没有真实桌面端设备令牌，带 `X-Device-Token` 的线上分支仅由单元测试与双区域 TLS Mock 覆盖，未向真实上游发送伪造令牌；不同渠道/账号的强制令牌策略仍需有真实令牌时另行验证。同一账号无设备令牌全量探测 32 个目录模型均未返回 `11128`：17 个 HTTP 200；12 个 `11158`（套餐 `personal_free_user` 不含该模型）；3 个 `11166`（模型已于 2026-12-03 下线，提示替代 `gemini-3.5-flash`）。
+
+2026-12-27 已在用户自行完成中国区 OAuth 的隔离实例中验证：模型目录 HTTP 200（20 项）、`qwen4-max` Chat 非流式 HTTP 200、SSE HTTP 200 且单个 `[DONE]`、字符串 `tool_choice:"required"` 产生 tool call，提交固定 tool result 后多轮 HTTP 200。`hy4std` 在 `max_tokens=16` 下曾以 `length` 结束且正文为空，说明模型思考/输出预算必须按模型选择；不能把一次模型结果推广到所有模型。上游不接受强制函数对象 `tool_choice`（实测业务码 `11101`），网关现在显式返回 `unsupported_feature`。Mock Server 仍用于覆盖粘帧、损坏帧、取消、刷新并发等难以安全构造的异常；国际区 profile/头部已有双区域 TLS Mock 验证，另有一次真实国际 OAuth 目录成功、Chat 返回 HTTP 400/`11128`；会话头补齐后的真实国际账号非流式 Chat 与 SSE 已复测通过；带真实设备令牌的线上分支仍待有令牌环境验证。其他账号、额度口径和长期兼容性仍需实际用户授权与后续实测。

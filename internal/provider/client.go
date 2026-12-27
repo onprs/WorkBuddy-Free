@@ -9,18 +9,25 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/onprs/workbuddy-free/internal/credential"
 	"github.com/onprs/workbuddy-free/internal/transport"
 )
 
 const (
-	userAgentCN   = "CLI/2.191.3 CodeBuddy/2.191.3"
-	userAgentIntl = "WorkBuddy/5.8.3 WorkBuddy AI/5.8.3 CLI/2.63.2"
+	cnCLIVersion         = "2.191.3"
+	userAgentCN          = "CLI/2.191.3 CodeBuddy/2.191.3"
+	intlCLIVersion       = "2.143.1"
+	userAgentIntlCLI     = "CLI/2.143.1 CodeBuddy/2.143.1"
+	intlCatalogVersion   = "5.8.3"
+	userAgentIntlCatalog = "WorkBuddy/5.8.3 WorkBuddy AI/5.8.3 CLI/2.63.2"
 )
 
 var ErrLoginPending = errors.New("authorization is still pending")
@@ -61,15 +68,17 @@ type Model struct {
 }
 
 type Client struct {
-	HTTP           *http.Client
-	Bases          map[string]string
-	UA             string
-	ControlTimeout time.Duration
-	ResolveHTTP    func(context.Context, string) (*http.Client, error)
-	pool           *transport.Pool
-	mu             sync.Mutex
-	logins         map[string]*loginSession
-	starting       int
+	HTTP                *http.Client
+	Bases               map[string]string
+	UA                  string
+	IntlDeviceToken     string
+	IntlDeviceTokenFile string
+	ControlTimeout      time.Duration
+	ResolveHTTP         func(context.Context, string) (*http.Client, error)
+	pool                *transport.Pool
+	mu                  sync.Mutex
+	logins              map[string]*loginSession
+	starting            int
 }
 
 func New(timeout time.Duration) *Client {
@@ -138,6 +147,10 @@ func (c *Client) base(region string) (string, error) {
 }
 
 func (c *Client) request(ctx context.Context, method, endpoint string, body []byte, cred *credential.Credential) (*http.Response, error) {
+	return c.requestWithHeaders(ctx, method, endpoint, body, cred, nil)
+}
+
+func (c *Client) requestWithHeaders(ctx context.Context, method, endpoint string, body []byte, cred *credential.Credential, extra http.Header) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -153,7 +166,7 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body []by
 		}
 		req.Header.Set("X-Product", "SaaS")
 		if cred.Region == "intl" {
-			req.Header.Set("User-Agent", userAgentIntl)
+			req.Header.Set("User-Agent", userAgentIntlCatalog)
 		} else {
 			req.Header.Set("User-Agent", userAgentCN)
 		}
@@ -161,32 +174,61 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body []by
 			req.Header.Set("X-IDE-Type", "WorkBuddy")
 			if cred.Region == "intl" {
 				req.Header.Set("X-IDE-Name", "WorkBuddy")
-				req.Header.Set("X-IDE-Version", "5.8.3")
+				req.Header.Set("X-IDE-Version", intlCatalogVersion)
 			}
 		}
 		if strings.HasSuffix(endpoint, "/v3/config") {
 			req.Header.Set("X-Requested-With", "XMLHttpRequest")
 			if cred.Region == "cn" {
-				req.Header.Set("X-Client-Version", "2.191.3")
+				req.Header.Set("X-Client-Version", cnCLIVersion)
 				req.Header.Set("X-Client-Platform", "linux")
 				req.Header.Set("X-Client-Product", "CodeBuddy")
+				if id, err := newHexUUID(); err == nil {
+					req.Header.Set("X-Request-ID", id)
+				}
 			} else {
+				req.Header.Set("Accept", "application/json")
+				if origin := endpointOrigin(endpoint); origin != "" {
+					req.Header.Set("Origin", origin)
+					req.Header.Set("Referer", origin+"/")
+				}
 				req.Header.Set("X-IDE-Type", "WorkBuddy")
 				req.Header.Set("X-IDE-Name", "WorkBuddy")
-				req.Header.Set("X-IDE-Version", "5.8.3")
+				req.Header.Set("X-IDE-Version", intlCatalogVersion)
+				req.Header.Set("X-Private-Data", "true")
+				req.Header.Set("X-Codebuddy-Request", "1")
+				req.Header.Set("X-Agent-Intent", "craft")
+				req.Header.Set("X-Agent-Purpose", "conversation")
+				req.Header.Set("X-Agent-Type", "main")
 			}
 		} else if strings.HasSuffix(endpoint, "/v2/enterprises/personal/models") {
+			req.Header.Set("X-Requested-With", "XMLHttpRequest")
 			req.Header.Set("X-Client-ID", "codebuddy-cli")
-			req.Header.Set("X-Client-Version", "2.191.3")
+			if cred.Region == "intl" {
+				req.Header.Set("User-Agent", userAgentIntlCLI)
+				req.Header.Set("X-Client-Version", intlCLIVersion)
+				if origin := endpointOrigin(endpoint); origin != "" {
+					req.Header.Set("Origin", origin)
+					req.Header.Set("Referer", origin+"/")
+				}
+			} else {
+				req.Header.Set("X-Client-Version", cnCLIVersion)
+			}
 		}
 		if cred.UID != "" {
 			req.Header.Set("X-User-Id", cred.UID)
 		}
 		if cred.EnterpriseID != "" {
 			req.Header.Set("X-Enterprise-Id", cred.EnterpriseID)
+			req.Header.Set("X-Tenant-Id", cred.EnterpriseID)
 		}
 		if cred.Domain != "" {
 			req.Header.Set("X-Domain", cred.Domain)
+		}
+	}
+	for name, values := range extra {
+		for _, value := range values {
+			req.Header.Add(name, value)
 		}
 	}
 	client, err := c.httpClient(ctx)
@@ -328,31 +370,31 @@ func quotaNumber(raw json.RawMessage) (float64, bool) {
 	return 0, false
 }
 
-func (c *Client) Chat(ctx context.Context, account credential.Credential, raw []byte) (*http.Response, error) {
+func (c *Client) Chat(ctx context.Context, account credential.Credential, raw []byte, opts ChatOptions) (*http.Response, error) {
 	base, err := c.base(account.Region)
 	if err != nil {
 		return nil, err
 	}
-	var request map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &request); err != nil {
-		return nil, err
-	}
-	request["stream"] = json.RawMessage("true")
-	if rawChoice, exists := request["tool_choice"]; exists {
-		normalized, normalizeErr := normalizeToolChoice(rawChoice)
-		if normalizeErr != nil {
-			return nil, normalizeErr
-		}
-		request["tool_choice"] = normalized
-	}
-	if _, exists := request["stream_options"]; !exists {
-		request["stream_options"] = json.RawMessage(`{"include_usage":true}`)
-	}
-	body, err := json.Marshal(request)
+	body, err := prepareChatRequestBody(raw, opts.DefaultMaxTokens)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.request(ctx, http.MethodPost, base+"/v2/chat/completions", body, &account)
+	token, err := c.intlDeviceToken(account)
+	if err != nil {
+		return nil, err
+	}
+	if account.Region == "intl" {
+		account.DeviceToken = token
+	}
+	req, err := buildChatRequest(ctx, base, account, body, opts.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	client, err := c.httpClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -360,6 +402,271 @@ func (c *Client) Chat(ctx context.Context, account credential.Credential, raw []
 		return resp, nil
 	}
 	return nil, readUpstreamError(resp)
+}
+
+type chatIdentity struct {
+	conversationID string
+	requestID      string
+	messageID      string
+	traceID        string
+	spanID         string
+}
+
+func newChatIdentity(accountID, sessionID string) (chatIdentity, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	var conversationID uuid.UUID
+	if sessionID == "" {
+		id, err := uuid.NewRandom()
+		if err != nil {
+			return chatIdentity{}, err
+		}
+		conversationID = id
+	} else {
+		conversationID = uuid.NewSHA1(uuid.NameSpaceURL, []byte(accountID+"\x00"+sessionID))
+	}
+	requestID, err := newHexUUID()
+	if err != nil {
+		return chatIdentity{}, err
+	}
+	messageID, err := newHexUUID()
+	if err != nil {
+		return chatIdentity{}, err
+	}
+	traceID, err := newHexUUID()
+	if err != nil {
+		return chatIdentity{}, err
+	}
+	spanSource, err := newHexUUID()
+	if err != nil {
+		return chatIdentity{}, err
+	}
+	return chatIdentity{
+		conversationID: conversationID.String(),
+		requestID:      requestID,
+		messageID:      messageID,
+		traceID:        traceID,
+		spanID:         spanSource[:16],
+	}, nil
+}
+
+func newHexUUID() (string, error) {
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return "", err
+	}
+	return strings.ReplaceAll(id.String(), "-", ""), nil
+}
+
+// intlDeviceToken 解析国际站 Chat 可用真实设备令牌。
+// 优先级：WG_INTL_DEVICE_TOKEN > WG_INTL_DEVICE_TOKEN_FILE > 凭据 device_token。
+// 所有来源缺失时返回空字符串；网关不生成或伪造令牌。
+func (c *Client) intlDeviceToken(account credential.Credential) (string, error) {
+	if account.Region != "intl" {
+		return "", nil
+	}
+	raw := c.IntlDeviceToken
+	if strings.TrimSpace(raw) == "" && c.IntlDeviceTokenFile != "" {
+		fileToken, err := readDeviceTokenFile(c.IntlDeviceTokenFile, account.UID)
+		if err != nil {
+			return "", err
+		}
+		raw = fileToken
+	}
+	if strings.TrimSpace(raw) == "" {
+		raw = account.DeviceToken
+	}
+	return credential.NormalizeDeviceToken(raw)
+}
+
+func readDeviceTokenFile(path, uid string) (string, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("stat device token path: %w", err)
+	}
+	target := path
+	if info.IsDir() {
+		name := deviceTokenFilename(uid)
+		if name == "" {
+			return "", nil
+		}
+		found := false
+		for _, candidateName := range []string{name + ".txt", name} {
+			candidate := filepath.Join(path, candidateName)
+			stat, statErr := os.Stat(candidate)
+			if statErr == nil {
+				if stat.IsDir() {
+					continue
+				}
+				target = candidate
+				found = true
+				break
+			}
+			if !errors.Is(statErr, os.ErrNotExist) {
+				return "", fmt.Errorf("stat device token file: %w", statErr)
+			}
+		}
+		if !found {
+			return "", nil
+		}
+	}
+	file, err := os.Open(target)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("open device token file: %w", err)
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, credential.MaxDeviceTokenBytes+129))
+	if err != nil {
+		return "", fmt.Errorf("read device token file: %w", err)
+	}
+	if len(raw) > credential.MaxDeviceTokenBytes+128 {
+		return "", credential.ErrInvalidDeviceToken
+	}
+	return credential.NormalizeDeviceToken(string(raw))
+}
+
+func deviceTokenFilename(uid string) string {
+	uid = strings.TrimSpace(uid)
+	if uid == "" || uid == "." || uid == ".." || filepath.Base(uid) != uid || strings.ContainsAny(uid, `/\`) || strings.ContainsRune(uid, 0) {
+		return ""
+	}
+	return uid
+}
+
+func conversationHeaders(accountID, sessionID string) (http.Header, error) {
+	identity, err := newChatIdentity(accountID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	headers := make(http.Header, 3)
+	headers.Set("X-Conversation-ID", identity.conversationID)
+	headers.Set("X-Conversation-Request-ID", identity.requestID)
+	headers.Set("X-Conversation-Message-ID", identity.messageID)
+	return headers, nil
+}
+
+// buildChatRequest 构造与官方区域客户端一致的 /v2/chat/completions 出站请求。
+// 国内站对齐 Linux CodeBuddy CLI 2.191.3（gzip 压缩、无 Origin/Referer/X-No-*）；
+// 国际站对齐 CLI 会话协议（未压缩 JSON，不混用目录桌面 UA，不发送 refresh token）。
+// 国际站在用户合法提供真实设备令牌时附加 X-Device-Token，不生成或伪造。
+func buildChatRequest(ctx context.Context, base string, account credential.Credential, body []byte, sessionID string) (*http.Request, error) {
+	identity, err := newChatIdentity(account.ID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	wireBody := body
+	if account.Region == "cn" {
+		wireBody, err = gzipCompress(body)
+		if err != nil {
+			return nil, err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v2/chat/completions", bytes.NewReader(wireBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("X-Product", "SaaS")
+	req.Header.Set("X-Conversation-ID", identity.conversationID)
+	req.Header.Set("X-Conversation-Request-ID", identity.requestID)
+	req.Header.Set("X-Root-Request-ID", identity.requestID)
+	req.Header.Set("X-Conversation-Message-ID", identity.messageID)
+	req.Header.Set("X-Request-ID", identity.messageID)
+	req.Header.Set("X-Trace-ID", identity.traceID)
+	req.Header.Set("traceparent", "00-"+identity.traceID+"-"+identity.spanID+"-01")
+	req.Header.Set("b3", identity.traceID+"-"+identity.spanID+"-1")
+	req.Header.Set("X-B3-TraceId", identity.traceID)
+	req.Header.Set("X-B3-SpanId", identity.spanID)
+	req.Header.Set("X-B3-Sampled", "1")
+
+	if account.Region == "cn" {
+		req.Header.Set("Content-Encoding", "gzip")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", userAgentCN)
+		req.Header.Set("X-Client-Version", cnCLIVersion)
+		req.Header.Set("X-Client-Platform", "linux")
+		req.Header.Set("X-Client-Product", "CodeBuddy")
+		req.Header.Set("X-IDE-Type", "CLI")
+		req.Header.Set("X-IDE-Name", "CLI")
+		req.Header.Set("X-IDE-Version", cnCLIVersion)
+		req.Header.Set("X-Private-Data", "false")
+		req.Header.Set("X-Codebuddy-Request", "1")
+		req.Header.Set("X-Agent-Intent", "craft")
+		req.Header.Set("X-Agent-Runtime", "other")
+		req.Header.Set("X-Agent-Type", "main")
+		req.Header.Set("X-Agent-Core", "agent-cli")
+		req.Header.Set("X-Feature-Module", "cli_local")
+		req.Header.Set("X-Agent-Purpose", "conversation")
+		req.Header.Set("x-stainless-arch", "x64")
+		req.Header.Set("x-stainless-lang", "js")
+		req.Header.Set("x-stainless-os", "Linux")
+		req.Header.Set("x-stainless-package-version", "7.39.0")
+		req.Header.Set("x-stainless-retry-count", "0")
+		req.Header.Set("x-stainless-runtime", "node")
+		req.Header.Set("x-stainless-runtime-version", "v24.21.0")
+		if account.AccessToken != "" {
+			req.Header.Set("Authorization", "Bearer "+account.AccessToken)
+		}
+		if account.UID != "" {
+			req.Header.Set("X-User-Id", account.UID)
+		}
+		if account.EnterpriseID != "" {
+			req.Header.Set("X-Enterprise-Id", account.EnterpriseID)
+			req.Header.Set("X-Tenant-Id", account.EnterpriseID)
+		}
+		if account.Domain != "" {
+			req.Header.Set("X-Domain", account.Domain)
+		}
+		return req, nil
+	}
+
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("User-Agent", userAgentIntlCLI)
+	req.Header.Set("Origin", base)
+	req.Header.Set("Referer", base+"/")
+	req.Header.Set("X-Client-ID", "codebuddy-cli")
+	req.Header.Set("X-Client-Version", intlCLIVersion)
+	if token, err := credential.NormalizeDeviceToken(account.DeviceToken); err != nil {
+		return nil, err
+	} else if token != "" {
+		req.Header.Set("X-Device-Token", token)
+	}
+	if account.AccessToken != "" {
+		req.Header.Set("Authorization", "Bearer "+account.AccessToken)
+	} else {
+		req.Header.Set("X-No-Authorization", "1")
+	}
+	if account.UID != "" {
+		req.Header.Set("X-User-Id", account.UID)
+	} else {
+		req.Header.Set("X-No-User-Id", "1")
+	}
+	if account.EnterpriseID != "" {
+		req.Header.Set("X-Enterprise-Id", account.EnterpriseID)
+		req.Header.Set("X-Tenant-Id", account.EnterpriseID)
+	} else {
+		req.Header.Set("X-No-Enterprise-Id", "1")
+	}
+	if account.Domain != "" {
+		req.Header.Set("X-Domain", account.Domain)
+	} else {
+		req.Header.Set("X-No-Department-Info", "1")
+	}
+	return req, nil
+}
+
+func endpointOrigin(endpoint string) string {
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return ""
+	}
+	return parsed.Scheme + "://" + parsed.Host
 }
 
 func normalizeToolChoice(raw json.RawMessage) (json.RawMessage, error) {
@@ -522,39 +829,59 @@ func readUpstreamError(resp *http.Response) error {
 func readUpstreamErrorBody(resp *http.Response) error {
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	var envelope struct {
-		Code  int    `json:"code"`
-		Msg   string `json:"msg"`
+		Code  json.RawMessage `json:"code"`
+		Msg   string          `json:"msg"`
 		Error *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
+			Code    json.RawMessage `json:"code"`
+			Message string          `json:"message"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(data, &envelope)
 	message := envelope.Msg
-	code := envelope.Code
+	code := parseErrorCode(envelope.Code)
 	if envelope.Error != nil {
-		message = envelope.Error.Message
-		if envelope.Error.Code != 0 {
-			code = envelope.Error.Code
+		if envelope.Error.Message != "" {
+			message = envelope.Error.Message
+		}
+		if nestedCode := parseErrorCode(envelope.Error.Code); nestedCode != 0 {
+			code = nestedCode
 		}
 	}
 	return &UpstreamError{StatusCode: resp.StatusCode, Code: code, Message: message, RetryAfter: resp.Header.Get("Retry-After")}
 }
 
+func parseErrorCode(raw json.RawMessage) int {
+	if isJSONNull(raw) {
+		return 0
+	}
+	var number int
+	if json.Unmarshal(raw, &number) == nil {
+		return number
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		if parsed, err := strconv.Atoi(strings.TrimSpace(text)); err == nil {
+			return parsed
+		}
+	}
+	return 0
+}
+
 func decodeEnvelope(raw []byte) (json.RawMessage, int, string, error) {
 	var envelope struct {
-		Code int             `json:"code"`
+		Code json.RawMessage `json:"code"`
 		Msg  string          `json:"msg"`
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil, 0, "", fmt.Errorf("invalid upstream envelope: %w", err)
 	}
-	if envelope.Code != 0 {
-		if envelope.Code == 11217 {
-			return nil, envelope.Code, envelope.Msg, ErrLoginPending
+	code := parseErrorCode(envelope.Code)
+	if code != 0 {
+		if code == 11217 {
+			return nil, code, envelope.Msg, ErrLoginPending
 		}
-		return nil, envelope.Code, envelope.Msg, &UpstreamError{Code: envelope.Code, Message: envelope.Msg}
+		return nil, code, envelope.Msg, &UpstreamError{Code: code, Message: envelope.Msg}
 	}
 	return envelope.Data, 0, envelope.Msg, nil
 }

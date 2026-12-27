@@ -32,6 +32,8 @@
 - **本地真实账号初始探测（2026-12-27，国内 OAuth）**：设备流成功并持久化单账号；初始 `GET /v3/config` 使用 Authorization Bearer 和网关 UA，返回 HTTP 400 / `code=12403`。CangShui 固定提交的 `models.go` 同时明确列出 `/v3/config`、`/v2/enterprises/personal/models` 两个目录来源，并为国内 `/v3/config` 设置 CodeBuddy CLI UA、`X-Requested-With`、`X-Client-Version`、`X-Client-Platform`、`X-Client-Product`；随后按该证据补齐请求头和回退端点。原始 OAuth token、响应正文和 API key 均未写入文档或普通日志。
 - **本地真实协议验收（2026-12-27，国内 OAuth）**：同一授权账号在补充目录头和个人目录回退后，`GET /v1/models` 返回 HTTP 200、20 个账号可用模型。`qwen4-max` 非流式 Chat 返回 HTTP 200、正文 `OK`、真实 usage `27/12/39`；同模型 SSE 返回 HTTP 200、9 个 data 帧、一个 `[DONE]` 且无 error event。`tool_choice:"required"` 返回一个 `echo_value` tool call，随后提交固定 tool result 的多轮请求返回 HTTP 200、finish `stop`。强制函数对象形式由网关明确拒绝为 `400 unsupported_feature`，因为上游对该形状返回 `11101`。测试没有执行外部工具；原始 OAuth token、响应正文和 API key 只存在于权限受限临时目录，未写入文档或普通日志。
 
+- **本地真实协议验收（2026-12-28，国际 OAuth）**：隔离实例完成真实国际站 OAuth 并保存单账号；`GET /v1/models` 返回 HTTP 200、32 个模型。请求格式修正后，无桌面端 `X-Device-Token` 的 `deepseek-v4.1-flash`、`auto`、`qwen4-max`、`glm-5.3` 非流式 Chat 均返回 HTTP 200、正文 `OK`，未再出现 `11128`；`hy4std` 在 32 输出预算下以 `length` 结束且正文为空。`deepseek-v4.1-flash` SSE 返回 HTTP 200、4 个 data 帧、单个 `[DONE]`、无 error event。随后在无设备令牌条件下全量探测 32 个目录模型，均未返回 `11128`：17 个 HTTP 200（`auto`、`deepseek-v4.1-flash`、`deepseek-v4.1-flash-sg`、`glm-5.3`、`glm-5.3-flash`、`glm-5.4`、`hy4.1-flash`、`hy4.1-flash-paid`、`hy4std`、`kimi-k3`、`kimi-k3.1-pro`、`kimi-k3.2-flash`、`max-model`、`minimax-m3.1-flash`、`minimax-m4`、`qwen4-max`、`step-5`；其中推理型模型在 `max_tokens=16` 下可能以 `length` 结束且正文为空），12 个返回 `11158`（`gemini-4-neon`、`gemini-helium`、`gpt-6-astra`、`gpt-6-luna`、`gpt-6-sol`、`gpt-6.1-sol`、`gpt-6.1-terra`、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.3-astra`、`grok-4.7`、`kimi-k3.1-pro-highspeed`；上游消息为 `model [x] is not allowed for user type [personal_free_user]`），3 个返回 `11166`（`gemini-4-argon`、`gemini-4-carbon`、`gemini-4-hydrogen`；上游消息 `model [x] is offline since 2026-12-03 (replacement: gemini-3.5-flash)`）。本账号的模型限制来自套餐与下线状态，未观察到设备令牌导致的 `11128`；网关现已将 `11158`、`11166` 分别映射为 `400 upstream_model_not_in_plan` 与 `400 upstream_model_offline`；本次环境没有真实桌面端设备令牌，`X-Device-Token` 透传分支只通过单元测试与双区域 TLS Mock 验证，未向真实上游发送伪造令牌；原始 OAuth token、响应正文与 API key 仅存在于权限受限临时目录，验收后清理。
+
 ### Chat、SSE、工具与推理
 
 - 参考实现把下游 Chat 请求送往 `/v2/chat/completions`，以 SSE 读取；非流式下游可在网关本地聚合。上游 body 是否接受非流式、客户端头、工具 schema 与各种错误码有实现/版本差异，尚未在本项目环境验证。
@@ -70,15 +72,22 @@ Manager 的账号页、仪表盘与统计页把取数失败和空结果拆开；
 6. 模型目录通过已观察到的目录端点获取并短期缓存；缓存不可用且上游失败时返回失败，不返回静态假列表。
 7. 默认不记录请求/响应正文、Authorization、Cookies、Token、API Key 或代理密码。只记录 request ID、model、状态码、耗时和错误分类。
 
+### 国际站渠道校验与 `X-Device-Token` 补充证据
+
+- [opencode-workbuddy-connect README](https://github.com/leezone/opencode-workbuddy-connect) 记录：`/v2/chat/completions` 受 T-Sec TuringShield 渠道校验，缺少有效 `X-Device-Token` 返回业务码 `11128`（`request illegal`）；计费与模型目录不做该校验，仅 Chat 受控。令牌由 WorkBuddy 桌面端内置原生 Turing SDK 生成（Windows/macOS 才有），有效期约 5 分钟；可手工提供 `WORKBUDDY_DEVICE_TOKEN`（国际站）/`WORKBUDDY_CN_DEVICE_TOKEN`（国内站），未提供时仍发出请求并把 `11128` 作为错误提示返回。
+- [workbuddy2api-hub `docs/DEVICE-TOKEN.md`](https://github.com/niyouqianma/workbuddy2api-hub/blob/main/docs/DEVICE-TOKEN.md) 与 [v2.9.0 发布说明](https://github.com/niyouqianma/workbuddy2api-hub/releases/tag/v2.9.0) 记录：令牌来源优先级包含热读文件（单文件或按 UID 目录，缓存 5–60 秒）、账号凭据 `deviceToken`/`device_token`、全局配置；单行可见 ASCII、长度上限 131072 字节；国际版默认关闭该项以避免多号共用设备令牌关联，缺令牌时安全省略请求头，不伪造令牌。官方桌面端、CLI 与 VSCode 扩展的 SDK 渠道号不同，不可混用。
+- [codebuddy-intl-cpa `client_identity.go`](https://github.com/zidanefaqih/codebuddy-intl-cpa/blob/main/workbuddy/client_identity.go) 记录：导入凭据通常不带设备令牌，该实现从 `auth.deviceToken`/`device_token` 或根级 `deviceToken`/`device_token` 读取，`WB_DEVICE_TOKEN` 环境变量优先；缺失时省略请求头而非伪造。该实现同时观察国际站部分请求会因缺少匹配的 IDE/CLI 渠道身份头被拒为 `11128`，而部分渠道请求可不带令牌通过，说明该码同时涵盖渠道身份与 TuringShield 校验，不能只归因于单个请求头。
+- **原生 SDK 静态分析补充（2026-12-28）**：对公开 npm 包 `@tencent-ai/codebuddy-code@2.192.0` 内置的调度层与 `darwin-arm64/turing_sdk.node`、`win32-x64/turing_sdk.node` + `TuringShieldSDK.dll` 的静态分析记录见 [device-token-research.md](device-token-research.md)，完整梳理了 `v3:<Base64>#0#<Base64>` 两段结构、TMFShark 在线签发与降级双路径、加密算法及无 Linux 原生实现的技术边界。
+
 ### 尚待验证
 
 - 国内与国际区域的当前 OAuth platform、请求头、UA、TLS/代理需求及授权 URL 交互。
 - `11217` 之外错误码及 HTTP 状态组合；账号查询端点在各区域是否可选，JWT claim 格式变化。
-- `/v3/config` 对不同账号/区域的精确响应 schema、缓存头及访问权限；国内账号已通过目录头和第二端点回退完成一次真实模型目录验收，国际区域仍待验证。
+- `/v3/config` 对不同账号/区域的精确响应 schema、缓存头及访问权限；国内与国际均已通过真实模型目录验收（20 项 / 32 个模型），其他账号与缓存头行为仍待验证。
 - Chat 对 tool choice、并行调用、`stream_options.include_usage`、reasoning 字段、多模态、max output 和消息内容块的全面支持；本次仅验证了 `qwen4-max` 的普通 Chat、SSE、字符串 `tool_choice:"required"` 和一轮工具结果回传。
 - 上游 SSE 是否有 `event:`、空行之外心跳、CRLF、跨行 data、粘帧和末尾 usage 变体。
 - 凭据刷新是否轮换 refresh token、何种 401 可恢复、并发刷新冲突语义。
-- 国际区 OAuth、模型端点、模型目录和 Chat 的真实账号兼容性；其中 `workbuddy-ai` / `www.workbuddy.ai` 已通过 TLS Mock 观察 profile 请求行为，但没有真实账号通过授权。2026-12-27 用户尝试登录时官方页面明确显示 `Account Access Restricted`，并写明 `Your account is temporarily unavailable due to security policy restrictions. Please contact Tencent Cloud Support for assistance.`；需账号持有者联系官方支持或在官方恢复后重新授权，不能绕过该上游安全状态。网关数据库没有新增国际账号，未发出真实国际模型/Chat 请求。
-- 其他真实账号请求、额度统计和连接池性能；本次仅观察到 `qwen4-max` 的单次真实请求 usage 与网关日志 TTFT，未做性能基准。
+- 国际区 OAuth、模型端点、模型目录和 Chat 的真实账号兼容性：OAuth、目录、非流式 Chat 与 SSE 已完成真实账号复测，无设备令牌未再触发 `11128`；真实的桌面端 `X-Device-Token` 线上透传分支尚无真实令牌样本，仍待验证。2026-12-27 曾在测试账号登录页观察到 `Account Access Restricted`（需账号持有人联系官方支持，不能绕过）；该记录仅代表当时账号状态，不作为当前验收前提。
+- 其他真实账号请求、额度统计和连接池性能；本次观察到国内 `qwen4-max` 与国际多个抽样模型的真实 usage，但未做性能基准。
 
-国内账号的上述一次实机结果仅证明该账号、该时间点和该客户端请求形状；国际区域账号当前被官方限制登录，故尚无国际实机协议结果；其他账号、模型能力漂移、额度口径和上游官方稳定性也不能标注为全面验证。
+国内账号的上述一次实机结果仅证明该账号、该时间点和该客户端请求形状；国际区域已完成真实账号 OAuth、目录、非流式 Chat 与 SSE 复测；真实桌面端设备令牌透传分支仍待有令牌环境验证。其他账号、模型能力漂移、额度口径和上游官方稳定性也不能标注为全面验证。

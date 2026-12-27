@@ -90,6 +90,9 @@ func (s *Store) SaveAccount(c credential.Credential) error {
 		if c.Note == "" {
 			c.Note = current.Note
 		}
+		if c.DeviceToken == "" {
+			c.DeviceToken = current.DeviceToken
+		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -181,6 +184,9 @@ func (s *Store) UpdateAccountCredential(expected, refreshed credential.Credentia
 	}
 	refreshed.Enabled, refreshed.ProxyID = current.Enabled, current.ProxyID
 	refreshed.Note = current.Note
+	if refreshed.DeviceToken == "" {
+		refreshed.DeviceToken = current.DeviceToken
+	}
 	refreshed.CreatedAt = current.CreatedAt
 	refreshed.UpdatedAt = time.Now().UTC()
 	plain, err := refreshed.Marshal()

@@ -4,7 +4,7 @@
 
 当前集成版本提供双 listener 的单进程网关：OAuth/JSON 凭据、多账号加密存储、独立管理员 bcrypt 会话、模型 API keys、动态账号模型目录、账号状态、Round Robin/Least Connections、sticky session、并发/限流/refresh、Chat Completions、Responses、Anthropic Messages、代理、只读额度、请求日志与中文 WebUI。容器/纯 Go Linux amd64/arm64 构建已完成。
 
-没有成功的真实上游证据时，API 明确失败，不返回静态模型清单或估算 token；不支持的多模态/内置工具/Anthropic count_tokens、强制函数对象 tool_choice 直接拒绝。国际区域目前只有 profile 和 TLS Mock 验证，需要用户在管理界面完成国际 OAuth 后再实测。
+没有成功的真实上游证据时，API 明确失败，不返回静态模型清单或估算 token；不支持的多模态/内置工具/Anthropic count_tokens、强制函数对象 tool_choice 直接拒绝。国际区域已完成真实 OAuth、目录、Chat 非流式与 SSE 验证；Chat 支持透传用户合法提供的原生桌面端 `X-Device-Token`（凭据字段、环境变量或外部热读文件），用于处理部分渠道的 `11128` 校验，不生成或伪造设备令牌。
 
 ## 运行拓扑
 

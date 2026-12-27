@@ -43,6 +43,8 @@ func run(logger *slog.Logger) error {
 	}
 	defer database.Close()
 	upstream := provider.New(cfg.UpstreamTimeout)
+	upstream.IntlDeviceToken = cfg.IntlDeviceToken
+	upstream.IntlDeviceTokenFile = cfg.IntlDeviceTokenFile
 	gateway := gate.New(database, upstream, logger)
 	if err := gateway.LoadConfiguration(context.Background()); err != nil {
 		return fmt.Errorf("load gateway configuration: %w", err)

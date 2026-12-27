@@ -67,8 +67,7 @@ func (c *Client) StartLogin(ctx context.Context, region string) (Login, error) {
 	}
 	endpoint := base + "/v2/plugin/auth/state?platform=" + url.QueryEscape(platform)
 	stateRequest := mustRequest(ctx, http.MethodPost, endpoint, body, loginUA(region))
-	stateRequest.Header.Set("X-Product", "SaaS")
-	stateRequest.Header.Set("X-Domain", mustHost(base))
+	applyAuthBaseHeaders(stateRequest, region, base, true)
 	resp, err := sessionClient.Do(stateRequest)
 	if err != nil {
 		return Login{}, err
@@ -91,6 +90,14 @@ func (c *Client) StartLogin(ctx context.Context, region string) (Login, error) {
 	parsed, err := url.Parse(result.AuthURL)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
 		return Login{}, errors.New("upstream returned a non-HTTPS authorization URL")
+	}
+	if region == "cn" {
+		query := parsed.Query()
+		if query.Get("version") == "" {
+			query.Set("version", cnCLIVersion)
+			parsed.RawQuery = query.Encode()
+			result.AuthURL = parsed.String()
+		}
 	}
 	idRaw := make([]byte, 18)
 	if _, err := rand.Read(idRaw); err != nil {
@@ -132,7 +139,9 @@ func (c *Client) PollLogin(ctx context.Context, id string) (*credential.Credenti
 		return nil, false, err
 	}
 	endpoint := base + "/v2/plugin/auth/token?state=" + url.QueryEscape(session.state)
-	resp, err := session.client.Do(mustRequest(ctx, http.MethodGet, endpoint, nil, loginUA(session.Region)))
+	tokenRequest := mustRequest(ctx, http.MethodGet, endpoint, nil, loginUA(session.Region))
+	applyAuthBaseHeaders(tokenRequest, session.Region, base, true)
+	resp, err := session.client.Do(tokenRequest)
 	if err != nil {
 		return nil, false, err
 	}
@@ -169,11 +178,10 @@ func (c *Client) PollLogin(ctx context.Context, id string) (*credential.Credenti
 	accountRequest, _ := http.NewRequestWithContext(ctx, http.MethodGet, accountURL, nil)
 	accountRequest.Header.Set("Accept", "application/json")
 	accountRequest.Header.Set("User-Agent", loginUA(session.Region))
+	applyAuthBaseHeaders(accountRequest, session.Region, base, false)
 	accountRequest.Header.Set("Authorization", "Bearer "+token.AccessToken)
-	accountRequest.Header.Set("X-Product", "SaaS")
-	accountRequest.Header.Set("X-Domain", token.Domain)
-	if token.Domain == "" {
-		accountRequest.Header.Set("X-Domain", mustHost(base))
+	if token.Domain != "" {
+		accountRequest.Header.Set("X-Domain", token.Domain)
 	}
 	response, requestErr := session.client.Do(accountRequest)
 	if requestErr != nil {
@@ -244,27 +252,37 @@ func (c *Client) Refresh(ctx context.Context, old credential.Credential) (creden
 		return credential.Credential{}, err
 	}
 	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Accept", "application/json, text/plain, */*")
+	request.Header.Set("X-Requested-With", "XMLHttpRequest")
 	request.Header.Set("User-Agent", loginUA(old.Region))
 	request.Header.Set("X-Refresh-Token", old.RefreshToken)
 	request.Header.Set("X-Auth-Refresh-Source", "plugin")
 	request.Header.Set("X-Product", "SaaS")
+	if id, idErr := newHexUUID(); idErr == nil {
+		request.Header.Set("X-Request-ID", id)
+	}
 	if old.Domain != "" {
 		request.Header.Set("X-Domain", old.Domain)
 	} else {
 		request.Header.Set("X-Domain", mustHost(base))
 	}
-	if old.Region == "intl" {
-		request.Header.Set("X-Product", "SaaS")
+	if old.Region == "cn" {
+		request.Header.Set("X-Client-Version", cnCLIVersion)
+		request.Header.Set("X-Client-Platform", "linux")
+		request.Header.Set("X-Client-Product", "CodeBuddy")
+	} else {
+		request.Header.Set("Origin", base)
+		request.Header.Set("Referer", base+"/")
 		request.Header.Set("X-IDE-Type", "WorkBuddy")
 		request.Header.Set("X-IDE-Name", "WorkBuddy")
-		request.Header.Set("X-IDE-Version", "5.8.3")
+		request.Header.Set("X-IDE-Version", intlCatalogVersion)
 	}
 	if old.UID != "" {
 		request.Header.Set("X-User-Id", old.UID)
 	}
 	if old.EnterpriseID != "" {
 		request.Header.Set("X-Enterprise-Id", old.EnterpriseID)
+		request.Header.Set("X-Tenant-Id", old.EnterpriseID)
 	}
 	httpClient, err := c.httpClient(ctx)
 	if err != nil {
@@ -308,9 +326,35 @@ func (c *Client) Refresh(ctx context.Context, old credential.Credential) (creden
 
 func loginUA(region string) string {
 	if region == "intl" {
-		return userAgentIntl
+		return userAgentIntlCatalog
 	}
 	return userAgentCN
+}
+
+func applyAuthBaseHeaders(request *http.Request, region, base string, anonymous bool) {
+	request.Header.Set("X-Requested-With", "XMLHttpRequest")
+	request.Header.Set("X-Product", "SaaS")
+	request.Header.Set("X-Domain", mustHost(base))
+	if id, err := newHexUUID(); err == nil {
+		request.Header.Set("X-Request-ID", id)
+	}
+	if region == "cn" {
+		request.Header.Set("X-Client-Version", cnCLIVersion)
+		request.Header.Set("X-Client-Platform", "linux")
+		request.Header.Set("X-Client-Product", "CodeBuddy")
+		if anonymous {
+			request.Header.Set("X-No-Authorization", "true")
+			request.Header.Set("X-No-User-Id", "true")
+			request.Header.Set("X-No-Enterprise-Id", "true")
+			request.Header.Set("X-No-Department-Info", "true")
+		}
+		return
+	}
+	request.Header.Set("Origin", base)
+	request.Header.Set("Referer", base+"/")
+	if anonymous {
+		request.Header.Set("X-No-Authorization", "1")
+	}
 }
 
 func mustHost(base string) string {

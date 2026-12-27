@@ -21,7 +21,7 @@
 - [x] 运行 `go test ./...`、`go vet ./...`、`go test -race ./...`；空账号双端口 HTTP 冒烟通过。
 - [x] README 提供公开用户可执行配置与运行步骤，并记录中国区真实验收结果及剩余未验证范围。
 
-**验收边界：**中国区单账号于 2026-12-27 完成真实 OAuth、动态目录、qwen4-max Chat、SSE、Tool Calling 和固定 tool result 多轮回传。初始目录 HTTP 400 / `code=12403` 已由已核对的客户端头和个人模型目录回退修复。国际区已有 profile、OAuth/目录 Mock 与独立 cookie jar，真实授权/Chat 尚待用户在管理控制台自行完成。跨账号调度、控制台、Responses/Messages、额度、代理、统计和双架构构建已有实现及 Mock 检查；未运行 Docker 镜像构建或长时间压测。强制函数对象 `tool_choice` 和 Anthropic `count_tokens` 明确不支持。
+**验收边界：**中国区单账号于 2026-12-27 完成真实 OAuth、动态目录、qwen4-max Chat、SSE、Tool Calling 和固定 tool result 多轮回传。初始目录 HTTP 400 / `code=12403` 已由已核对的客户端头和个人模型目录回退修复。国际区已有 profile、OAuth/目录 Mock 与独立 cookie jar，并完成真实 OAuth、目录读取（32 个模型）、多个模型非流式 Chat 与 SSE 复测；无设备令牌未再返回 `11128`，可选 `X-Device-Token` 透传分支仅由单元测试与 TLS Mock 覆盖。跨账号调度、控制台、Responses/Messages、额度、代理、统计和双架构构建已有实现及 Mock 检查；未运行 Docker 镜像构建或长时间压测。强制函数对象 `tool_choice` 和 Anthropic `count_tokens` 明确不支持。
 
 ## Phase 2：WebUI 与服务器部署 — 实现完成
 
@@ -43,7 +43,7 @@
 - [x] 模型授权筛选、账号 status/cooldown、账号级/全局代理配置和热更新。
 - [x] 只读 quota summary 返回实际可解析字段；没有契约/字段时留空或返回明确错误。
 
-Quota 契约仅有固定提交的第三方源码证据，不是腾讯官方发布契约；国际区没有真实授权账号验收。
+Quota 契约仅有固定提交的第三方源码证据，不是腾讯官方发布契约；国际区已完成基础真实账号验收，带设备令牌渠道待验证。
 
 ## Phase 4：协议兼容 — 基础协议适配完成
 
@@ -62,8 +62,10 @@ Anthropic 不伪造 signed thinking block 或 input token count。Responses/Anth
 - [x] 基础 benchmark、异常和 race 测试及 CI 双架构 / Release 工作流。
 - [x] `go test -run '^$' -bench 'Benchmark(AggregateSSE|AcquireRoundRobin32Accounts)$' -benchmem` 单次微基准；结果见本机验证记录，非长期压测。
 - [x] 中国区真实模型目录、qwen4-max Chat、SSE、Tool Calling 和固定工具结果多轮验收。
-- [ ] 真实国际账号 OAuth/目录/Chat 验收、长期 soak test 和更多模型/账号矩阵。Docker 镜像构建和单次运行冒烟已完成。
+- [x] 国际区设备令牌链路：支持透传用户合法提供的 `X-Device-Token`（凭据字段/环境变量/热读文件），并用真实国际账号完成 OAuth/目录/非流式 Chat/SSE 复测；全量 32 个模型无令牌探测均未触发 `11128`。
+- [ ] 真实桌面端 `X-Device-Token` 强制令牌渠道实测（需用户合法令牌，不伪造）。
+- [ ] 长期 soak test 和更多模型/账号矩阵。Docker 镜像构建和单次运行冒烟已完成。
 
 ## 依赖与待办
 
-下一项真实上游工作是国际账号授权验收。2026-12-27 官方 `www.workbuddy.ai` 登录页对测试账号显示 `Account Access Restricted`，要求用户联系 Tencent Cloud Support；网关未保存该账号，未发国际模型请求。该限制只能由账号持有人和上游官方处理，禁止绕过；官方解除限制或用户另行获得可登录且获授权的测试账号后，再由用户自行 OAuth 并运行目录/Chat 验收。长期服务 soak test 和更多模型/账号矩阵仍需单独验证。所有阶段不得引入账号注册、签到/活跃伪造、平台风控绕过、额度规避、账号交易或公开代运营功能。
+下一步真实上游工作是在持有真实桌面端 `X-Device-Token` 的环境中验证强制令牌渠道：当前真实国际账号无令牌已不再返回 `11128`，网关透传用户合法提供的真实令牌，不生成或伪造令牌；无令牌时省略该头，并按上游响应映射错误。2026-12-27 的 `Account Access Restricted` 记录仅代表当时测试账号状态，需由账号持有人联系官方处理，禁止绕过。其余工作包括长期服务 soak test 和更多模型/账号矩阵验证。所有阶段不得引入账号注册、签到/活跃伪造、平台风控绕过、额度规避、账号交易或公开代运营功能。

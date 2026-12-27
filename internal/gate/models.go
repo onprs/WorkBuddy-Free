@@ -134,6 +134,19 @@ func hasModel(models []provider.Model, id string) bool {
 	return false
 }
 
+func (g *Gateway) modelMaxOutputTokens(account credential.Credential, modelID string) int64 {
+	cached, ok := g.cachedModels(account)
+	if !ok {
+		return 0
+	}
+	for _, model := range cached.models {
+		if model.ID == modelID && model.MaxOutputTokens > 0 {
+			return model.MaxOutputTokens
+		}
+	}
+	return 0
+}
+
 // Catalog 按账号独立获取授权目录，仅合并真实返回的模型。
 func (g *Gateway) Catalog(ctx context.Context, force bool) ([]ModelView, bool, []CatalogFailure, error) {
 	accounts, states, err := g.Store.AccountSnapshot(ctx)

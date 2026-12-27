@@ -10,30 +10,36 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/onprs/workbuddy-free/internal/credential"
 )
 
 type Config struct {
-	AdminAddr         string
-	APIAddr           string
-	DataDir           string
-	AdminKey          string
-	AdminKeyFile      string
-	AdminSecureCookie bool
-	APIKey            string
-	MasterKey         []byte
-	UpstreamTimeout   time.Duration
-	ShutdownTimeout   time.Duration
+	AdminAddr           string
+	APIAddr             string
+	DataDir             string
+	AdminKey            string
+	AdminKeyFile        string
+	AdminSecureCookie   bool
+	APIKey              string
+	IntlDeviceToken     string
+	IntlDeviceTokenFile string
+	MasterKey           []byte
+	UpstreamTimeout     time.Duration
+	ShutdownTimeout     time.Duration
 }
 
 func Load() (Config, error) {
 	c := Config{
-		AdminAddr:         env("WG_ADMIN_ADDR", "127.0.0.1:8080"),
-		APIAddr:           env("WG_API_ADDR", "127.0.0.1:8081"),
-		DataDir:           env("WG_DATA_DIR", "./data"),
-		APIKey:            strings.TrimSpace(os.Getenv("WG_API_KEY")),
-		AdminSecureCookie: strings.EqualFold(strings.TrimSpace(os.Getenv("WG_ADMIN_COOKIE_SECURE")), "true"),
-		UpstreamTimeout:   30 * time.Second,
-		ShutdownTimeout:   10 * time.Second,
+		AdminAddr:           env("WG_ADMIN_ADDR", "127.0.0.1:8080"),
+		APIAddr:             env("WG_API_ADDR", "127.0.0.1:8081"),
+		DataDir:             env("WG_DATA_DIR", "./data"),
+		APIKey:              strings.TrimSpace(os.Getenv("WG_API_KEY")),
+		IntlDeviceToken:     strings.TrimSpace(os.Getenv("WG_INTL_DEVICE_TOKEN")),
+		IntlDeviceTokenFile: env("WG_INTL_DEVICE_TOKEN_FILE", ""),
+		AdminSecureCookie:   strings.EqualFold(strings.TrimSpace(os.Getenv("WG_ADMIN_COOKIE_SECURE")), "true"),
+		UpstreamTimeout:     30 * time.Second,
+		ShutdownTimeout:     10 * time.Second,
 	}
 	if err := validAddr(c.AdminAddr); err != nil {
 		return Config{}, fmt.Errorf("WG_ADMIN_ADDR: %w", err)
@@ -78,6 +84,13 @@ func Load() (Config, error) {
 	}
 	if c.APIKey != "" && c.APIKey == c.AdminKey {
 		return Config{}, errors.New("WG_ADMIN_KEY and WG_API_KEY must be different secrets")
+	}
+	if c.IntlDeviceToken != "" {
+		token, err := credential.NormalizeDeviceToken(c.IntlDeviceToken)
+		if err != nil {
+			return Config{}, fmt.Errorf("WG_INTL_DEVICE_TOKEN: %w", err)
+		}
+		c.IntlDeviceToken = token
 	}
 	master, err := masterKey(os.Getenv("WG_MASTER_KEY"), filepath.Join(c.DataDir, "master.key"))
 	if err != nil {

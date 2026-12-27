@@ -43,17 +43,17 @@ func Parse(body []byte) (chat []byte, stream bool, err error) {
 		return nil, false, parseErr("invalid_request")
 	}
 	stream = false
-	if value, present := raw["stream"]; present {
+	if value, present := raw["stream"]; present && !isNull(value) {
 		if err := json.Unmarshal(value, &stream); err != nil {
 			return nil, false, parseErr("invalid_request")
 		}
 	}
 	for _, key := range []string{"background", "previous_response_id"} {
-		if _, present := raw[key]; present {
+		if value, present := raw[key]; present && !isNull(value) {
 			return nil, false, parseErr("unsupported_feature")
 		}
 	}
-	if value, present := raw["store"]; present {
+	if value, present := raw["store"]; present && !isNull(value) {
 		var store bool
 		if err := json.Unmarshal(value, &store); err != nil || store {
 			return nil, false, parseErr("unsupported_feature")
@@ -73,28 +73,30 @@ func Parse(body []byte) (chat []byte, stream bool, err error) {
 		"messages": messages,
 		"stream":   stream,
 	}
-	if value, present := raw["tools"]; present {
+	if value, present := raw["tools"]; present && !isNull(value) {
 		tools, err := parseTools(value)
 		if err != nil {
 			return nil, false, err
 		}
-		request["tools"] = tools
+		if len(tools) > 0 {
+			request["tools"] = tools
+		}
 	}
-	if value, present := raw["tool_choice"]; present {
+	if value, present := raw["tool_choice"]; present && !isNull(value) {
 		choice, err := parseToolChoice(value)
 		if err != nil {
 			return nil, false, err
 		}
 		request["tool_choice"] = choice
 	}
-	if value, present := raw["parallel_tool_calls"]; present {
+	if value, present := raw["parallel_tool_calls"]; present && !isNull(value) {
 		var parallel bool
 		if err := json.Unmarshal(value, &parallel); err != nil {
 			return nil, false, parseErr("invalid_request")
 		}
 		request["parallel_tool_calls"] = parallel
 	}
-	if value, present := raw["max_output_tokens"]; present {
+	if value, present := raw["max_output_tokens"]; present && !isNull(value) {
 		var max int64
 		if err := json.Unmarshal(value, &max); err != nil || max < 1 {
 			return nil, false, parseErr("invalid_request")
@@ -183,7 +185,12 @@ func parseInput(raw json.RawMessage, instructions json.RawMessage) ([]chatMessag
 				return nil, parseErr("invalid_request")
 			}
 			calls[call.ID] = true
-			messages = append(messages, chatMessage{Role: "assistant", ToolCalls: []protocol.ToolCall{call}})
+			// 同轮连续 function_call 必须合并到同一条 assistant 消息，避免上游校验 tool_call_id 序列报 400。
+			if n := len(messages); n > 0 && messages[n-1].Role == "assistant" {
+				messages[n-1].ToolCalls = append(messages[n-1].ToolCalls, call)
+			} else {
+				messages = append(messages, chatMessage{Role: "assistant", ToolCalls: []protocol.ToolCall{call}})
+			}
 		case "function_call_output":
 			callID, ok := stringField(item["call_id"])
 			if !ok || callID == "" || !calls[callID] {
@@ -324,7 +331,7 @@ func parseReasoning(raw json.RawMessage) (string, error) {
 		return "", parseErr("invalid_request")
 	}
 	switch effort {
-	case "low", "medium", "high":
+	case "low", "medium", "high", "max":
 		return effort, nil
 	default:
 		return "", parseErr("invalid_request")

@@ -14,6 +14,8 @@ services:
       WG_ADMIN_KEY: ${WG_ADMIN_KEY:-}
       WG_API_KEY: ${WG_API_KEY:-}
       WG_ADMIN_COOKIE_SECURE: ${WG_ADMIN_COOKIE_SECURE:-false}
+      WG_INTL_DEVICE_TOKEN: ${WG_INTL_DEVICE_TOKEN:-}
+      WG_INTL_DEVICE_TOKEN_FILE: ${WG_INTL_DEVICE_TOKEN_FILE:-}
     volumes:
       - workbuddy-data:/data
     security_opt:

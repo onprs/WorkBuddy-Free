@@ -33,6 +33,24 @@ func TestParseMessagesAndToolResults(t *testing.T) {
 	}
 }
 
+func TestParseAcceptsScalarSamplingAndNullToolChoice(t *testing.T) {
+	body := []byte(`{"model":"m","max_tokens":64,"temperature":0.5,"top_p":0.9,"tool_choice":null,"messages":[{"role":"user","content":"hi"}]}`)
+	got, stream, err := Parse(body)
+	if err != nil || stream {
+		t.Fatalf("Parse() stream=%v err=%v", stream, err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(got, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["temperature"] != 0.5 || out["top_p"] != 0.9 {
+		t.Fatalf("sampling params lost: %s", got)
+	}
+	if _, exists := out["tool_choice"]; exists {
+		t.Fatalf("null tool_choice should be omitted: %s", got)
+	}
+}
+
 func TestParseRejectsUnsupportedAndHidesDetails(t *testing.T) {
 	cases := [][]byte{
 		[]byte(`{}`),

@@ -2,7 +2,7 @@
 
 将已获授权的 WorkBuddy / CodeBuddy 多账号接入 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages 兼容客户端。提供中文管理后台、多账号调度、模型目录、账号状态、请求统计、API Key 和出站代理配置。
 
-> 管理后台、账号调度、三种 API 协议适配、统计和容器均已实现。中国区真实 OAuth/Chat/SSE/tool 多轮已验收；国际区真实验收仍需在控制台自行完成 OAuth。所有账号须由使用者本人合法授权。
+> 管理后台、账号调度、三种 API 协议适配、统计和容器均已实现。中国区真实 OAuth/Chat/SSE/tool 多轮已验收；国际区已完成真实 OAuth、模型目录、Chat 非流式与 SSE 验证，Chat 支持透传用户合法提供的原生桌面端 `X-Device-Token`。所有账号须由使用者本人合法授权。
 
 ## Docker Compose 部署
 
@@ -29,6 +29,8 @@ docker compose exec workbuddy cat /data/admin.key
 ## 账号管理
 
 管理后台可通过中国区/国际区 OAuth 授权，或导入 JSON 单账号、账号数组、常见 `{accounts:[...]}` 凭据包。OAuth 在用户浏览器完成，不会要求管理后台输入上游密码。导入提供预览、重复账号更新、逐条失败原因；凭据存入 SQLite 前使用独立 master key 做 AES-256-GCM 加密。
+
+国际站部分渠道的 Chat 请求需要原生桌面端 `X-Device-Token`。网关不生成或伪造该令牌，仅在用户合法提供时透传：可用凭据 JSON 的 `device_token`/`deviceToken` 字段、环境变量 `WG_INTL_DEVICE_TOKEN`，或由外部程序定时刷新的 `WG_INTL_DEVICE_TOKEN_FILE`（单文件，或按账号 UID 命名的目录文件）。未配置时请求不携带该头，上游返回的业务码 `11128` 会以渠道校验错误呈现。
 
 账号表支持备注、搜索、状态、批量启停/删除/状态检测、刷新凭据和额度查询。凭据导出需要再次确认管理员密码，并且会返回明文 JSON；只在受信任设备保存导出文件。
 

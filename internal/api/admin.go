@@ -14,6 +14,7 @@ import (
 
 	"github.com/onprs/workbuddy-free/internal/credential"
 	"github.com/onprs/workbuddy-free/internal/gate"
+	"github.com/onprs/workbuddy-free/internal/provider"
 	"github.com/onprs/workbuddy-free/internal/store"
 	"github.com/onprs/workbuddy-free/internal/transport"
 )
@@ -714,6 +715,15 @@ func (s *Server) dashboardRoute(w http.ResponseWriter, r *http.Request) {
 }
 
 func apiError(w http.ResponseWriter, err error) {
+	var upstream *provider.UpstreamError
+	if errors.As(err, &upstream) {
+		message := "上游请求失败"
+		if upstream.Code != 0 {
+			message += "（业务码 " + strconv.Itoa(upstream.Code) + "）"
+		}
+		writeJSONError(w, http.StatusBadGateway, "upstream_error", message)
+		return
+	}
 	status := http.StatusInternalServerError
 	code, msg := "internal_error", "管理操作失败"
 	if errors.Is(err, sql.ErrNoRows) {

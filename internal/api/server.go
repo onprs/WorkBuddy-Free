@@ -229,7 +229,8 @@ func validateChat(body []byte) error {
 	if decoder.Decode(&extra) != io.EOF {
 		return errors.New("请求必须只包含一个 JSON 对象")
 	}
-	if len(request.Stream) > 0 && !bytes.Equal(bytes.TrimSpace(request.Stream), []byte("true")) && !bytes.Equal(bytes.TrimSpace(request.Stream), []byte("false")) {
+	trimmedStream := bytes.TrimSpace(request.Stream)
+	if len(trimmedStream) > 0 && !bytes.Equal(trimmedStream, []byte("true")) && !bytes.Equal(trimmedStream, []byte("false")) && !bytes.Equal(trimmedStream, []byte("null")) {
 		return errors.New("stream 必须为布尔值")
 	}
 	if strings.TrimSpace(request.Model) == "" {

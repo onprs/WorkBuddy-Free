@@ -45,6 +45,26 @@ func authenticatedAdmin(t *testing.T, service *adminauth.Service) *http.Cookie {
 	return nil
 }
 
+func TestAdminAPIErrorPreservesUpstreamCode(t *testing.T) {
+	response := httptest.NewRecorder()
+	apiError(response, &provider.UpstreamError{StatusCode: http.StatusBadRequest, Code: 11128, Message: "private upstream detail"})
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadGateway)
+	}
+	var body struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Error.Code != "upstream_error" || !strings.Contains(body.Error.Message, "11128") || strings.Contains(body.Error.Message, "private upstream detail") {
+		t.Fatalf("unexpected sanitized error: %#v", body.Error)
+	}
+}
+
 func TestAdminSessionAndModelChatFlow(t *testing.T) {
 	var chats atomic.Int32
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -142,7 +162,7 @@ func TestAdminSessionAndModelChatFlow(t *testing.T) {
 		t.Fatalf("catalog=%#v status=%d", catalogBody, catalog.StatusCode)
 	}
 
-	request, _ = http.NewRequest(http.MethodPost, modelAPI.URL+"/v1/chat/completions", strings.NewReader(`{"model":"mock-model","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+	request, _ = http.NewRequest(http.MethodPost, modelAPI.URL+"/v1/chat/completions", strings.NewReader(`{"model":"mock-model","messages":[{"role":"user","content":"hi"}],"stream":null}`))
 	request.Header.Set("Authorization", "Bearer "+apiKey)
 	request.Header.Set("Content-Type", "application/json")
 	completion, err := http.DefaultClient.Do(request)

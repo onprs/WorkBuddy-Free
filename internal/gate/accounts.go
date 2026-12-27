@@ -183,6 +183,11 @@ func (g *Gateway) observeFailure(ctx context.Context, account credential.Credent
 	switch upstream.StatusCode {
 	case http.StatusUnauthorized:
 		state, code = "Invalid", "upstream_unauthorized"
+	case http.StatusForbidden:
+		if upstream.Code != 11140 {
+			return
+		}
+		state, code = "Invalid", "upstream_account_restricted"
 	case http.StatusPaymentRequired:
 		state, code = "Exhausted", "upstream_quota_exhausted"
 		ready = retryDeadline(upstream.RetryAfter, now, 0)

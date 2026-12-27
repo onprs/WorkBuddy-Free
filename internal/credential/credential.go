@@ -17,6 +17,26 @@ import (
 )
 
 var ErrInvalidCredential = errors.New("credential is missing a valid access token")
+var ErrInvalidDeviceToken = errors.New("device token must be single-line visible ASCII and at most 131072 bytes")
+
+const MaxDeviceTokenBytes = 131072
+
+// NormalizeDeviceToken 校验并裁剪真实桌面端 X-Device-Token；空值表示未提供。
+func NormalizeDeviceToken(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	if len(value) > MaxDeviceTokenBytes {
+		return "", ErrInvalidDeviceToken
+	}
+	for i := range len(value) {
+		if value[i] < 0x21 || value[i] > 0x7e {
+			return "", ErrInvalidDeviceToken
+		}
+	}
+	return value, nil
+}
 
 type Credential struct {
 	ID           string    `json:"id"`
@@ -27,6 +47,7 @@ type Credential struct {
 	Domain       string    `json:"domain,omitempty"`
 	AccessToken  string    `json:"access_token"`
 	RefreshToken string    `json:"refresh_token,omitempty"`
+	DeviceToken  string    `json:"device_token,omitempty"`
 	ExpiresAt    int64     `json:"expires_at,omitempty"`
 	Note         string    `json:"note,omitempty"`
 	ProxyID      string    `json:"proxy_id,omitempty"`
@@ -36,26 +57,27 @@ type Credential struct {
 }
 
 type Metadata struct {
-	ID           string    `json:"id"`
-	Region       string    `json:"region"`
-	UID          string    `json:"uid,omitempty"`
-	EnterpriseID string    `json:"enterprise_id,omitempty"`
-	Nickname     string    `json:"nickname,omitempty"`
-	Domain       string    `json:"domain,omitempty"`
-	AccessToken  string    `json:"access_token"`
-	HasRefresh   bool      `json:"has_refresh_token"`
-	ExpiresAt    int64     `json:"expires_at,omitempty"`
-	Enabled      bool      `json:"enabled"`
-	Note         string    `json:"note,omitempty"`
-	ProxyID      string    `json:"proxy_id,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID             string    `json:"id"`
+	Region         string    `json:"region"`
+	UID            string    `json:"uid,omitempty"`
+	EnterpriseID   string    `json:"enterprise_id,omitempty"`
+	Nickname       string    `json:"nickname,omitempty"`
+	Domain         string    `json:"domain,omitempty"`
+	AccessToken    string    `json:"access_token"`
+	HasRefresh     bool      `json:"has_refresh_token"`
+	HasDeviceToken bool      `json:"has_device_token"`
+	ExpiresAt      int64     `json:"expires_at,omitempty"`
+	Enabled        bool      `json:"enabled"`
+	Note           string    `json:"note,omitempty"`
+	ProxyID        string    `json:"proxy_id,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 func (c Credential) Public() Metadata {
 	return Metadata{ID: c.ID, Region: c.Region, UID: c.UID, EnterpriseID: c.EnterpriseID,
 		Nickname: c.Nickname, Domain: c.Domain, AccessToken: mask(c.AccessToken),
-		HasRefresh: c.RefreshToken != "", ExpiresAt: c.ExpiresAt, Enabled: c.Enabled,
+		HasRefresh: c.RefreshToken != "", HasDeviceToken: c.DeviceToken != "", ExpiresAt: c.ExpiresAt, Enabled: c.Enabled,
 		Note: c.Note, ProxyID: c.ProxyID, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt}
 }
 
@@ -177,6 +199,15 @@ func parseOne(value any, defaultRegion string) (Credential, error) {
 		CreatedAt:    time.Now().UTC(),
 		UpdatedAt:    time.Now().UTC(),
 	}
+	deviceToken := firstString(auth, "deviceToken", "device_token")
+	if deviceToken == "" {
+		deviceToken = firstString(root, "deviceToken", "device_token")
+	}
+	deviceToken, err := NormalizeDeviceToken(deviceToken)
+	if err != nil {
+		return Credential{}, err
+	}
+	c.DeviceToken = deviceToken
 	if c.RefreshToken == "" {
 		c.RefreshToken = firstString(root, "refreshToken", "refresh_token")
 	}
@@ -303,6 +334,12 @@ func fillJWTMetadata(c *Credential) {
 func Validate(c Credential) error {
 	if c.AccessToken == "" {
 		return ErrInvalidCredential
+	}
+	if c.DeviceToken != "" {
+		token, err := NormalizeDeviceToken(c.DeviceToken)
+		if err != nil || token != c.DeviceToken {
+			return ErrInvalidDeviceToken
+		}
 	}
 	if c.Region != "cn" && c.Region != "intl" {
 		return fmt.Errorf("invalid region %q", c.Region)

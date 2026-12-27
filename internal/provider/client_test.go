@@ -1,14 +1,19 @@
 package provider
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/onprs/workbuddy-free/internal/credential"
 )
 
@@ -81,17 +86,66 @@ func TestNormalizeToolChoiceRejectsForcedFunctionObject(t *testing.T) {
 	}
 }
 
-func TestChatForcesUpstreamSSEAndKeepsMessages(t *testing.T) {
+func TestChatForcesUpstreamSSEAndAlignsCNCLIProtocol(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v2/chat/completions" {
 			t.Fatalf("path = %s", r.URL.Path)
 		}
-		var body map[string]json.RawMessage
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if r.Header.Get("Content-Encoding") != "gzip" {
+			t.Fatalf("CN Chat Content-Encoding = %q, want gzip", r.Header.Get("Content-Encoding"))
+		}
+		if r.Header.Get("User-Agent") != userAgentCN ||
+			r.Header.Get("X-Requested-With") != "XMLHttpRequest" ||
+			r.Header.Get("X-Client-Version") != cnCLIVersion ||
+			r.Header.Get("X-Client-Platform") != "linux" ||
+			r.Header.Get("X-Client-Product") != "CodeBuddy" ||
+			r.Header.Get("X-IDE-Type") != "CLI" ||
+			r.Header.Get("X-IDE-Name") != "CLI" ||
+			r.Header.Get("X-IDE-Version") != cnCLIVersion ||
+			r.Header.Get("X-Codebuddy-Request") != "1" ||
+			r.Header.Get("X-Agent-Intent") != "craft" ||
+			r.Header.Get("X-Agent-Purpose") != "conversation" ||
+			r.Header.Get("X-Product") != "SaaS" ||
+			r.Header.Get("x-stainless-os") != "Linux" {
+			t.Fatalf("CN CLI headers incomplete: %#v", r.Header)
+		}
+		for _, forbidden := range []string{"Origin", "Referer", "X-Client-ID", "X-Refresh-Token", "X-Device-Token", "X-No-User-Id", "X-No-Enterprise-Id", "X-No-Department-Info"} {
+			if r.Header.Get(forbidden) != "" {
+				t.Fatalf("CN CLI request unexpectedly sent %s=%q", forbidden, r.Header.Get(forbidden))
+			}
+		}
+		if r.Header.Get("X-Request-ID") == "" || r.Header.Get("X-Request-ID") != r.Header.Get("X-Conversation-Message-ID") {
+			t.Fatalf("request/message ID mismatch: %q vs %q", r.Header.Get("X-Request-ID"), r.Header.Get("X-Conversation-Message-ID"))
+		}
+		if r.Header.Get("X-Root-Request-ID") == "" || r.Header.Get("X-Root-Request-ID") != r.Header.Get("X-Conversation-Request-ID") {
+			t.Fatalf("root/conversation request ID mismatch: %q vs %q", r.Header.Get("X-Root-Request-ID"), r.Header.Get("X-Conversation-Request-ID"))
+		}
+		if !strings.HasPrefix(r.Header.Get("traceparent"), "00-"+r.Header.Get("X-Trace-ID")+"-") {
+			t.Fatalf("invalid traceparent: %q (trace=%q)", r.Header.Get("traceparent"), r.Header.Get("X-Trace-ID"))
+		}
+		if r.Header.Get("X-Enterprise-Id") != "ent-1" || r.Header.Get("X-Tenant-Id") != "ent-1" {
+			t.Fatalf("enterprise/tenant headers mismatch: %q / %q", r.Header.Get("X-Enterprise-Id"), r.Header.Get("X-Tenant-Id"))
+		}
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if string(body["stream"]) != "true" || !strings.Contains(string(body["messages"]), "hello") || !strings.Contains(string(body["stream_options"]), "include_usage") {
-			t.Fatalf("unexpected body: %s", mustMarshal(body))
+		defer gz.Close()
+		var body struct {
+			Stream        bool `json:"stream"`
+			StreamOptions struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(gz).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if !body.Stream || !body.StreamOptions.IncludeUsage || len(body.Messages) != 2 || body.Messages[0].Role != "system" || body.Messages[1].Role != "user" || body.Messages[1].Content != "hello" {
+			t.Fatalf("unexpected normalized body: %+v", body)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
@@ -100,11 +154,345 @@ func TestChatForcesUpstreamSSEAndKeepsMessages(t *testing.T) {
 	client := New(time.Second)
 	client.HTTP = server.Client()
 	client.Bases["cn"] = server.URL
-	resp, err := client.Chat(context.Background(), credential.Credential{Region: "cn", AccessToken: "secret"}, []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"stream":false}`))
+	resp, err := client.Chat(context.Background(), credential.Credential{ID: "cn:u1", Region: "cn", UID: "u1", EnterpriseID: "ent-1", AccessToken: "secret", RefreshToken: "must-not-leak", DeviceToken: "must-not-send"}, []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"stream":false}`), ChatOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
+}
+
+func TestChatAddsStableInternationalConversationAndCLIHeaders(t *testing.T) {
+	var requests []http.Header
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v2/chat/completions" {
+			t.Fatalf("path = %s", r.URL.Path)
+		}
+		if r.Header.Get("Content-Encoding") != "" {
+			t.Fatalf("intl request unexpectedly compressed: %q", r.Header.Get("Content-Encoding"))
+		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body struct {
+			Messages []struct {
+				Role string `json:"role"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil || len(body.Messages) < 2 || body.Messages[0].Role != "system" {
+			t.Fatalf("intl request missing leading system message: %s", raw)
+		}
+		requests = append(requests, r.Header.Clone())
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	client := New(time.Second)
+	client.HTTP = server.Client()
+	client.Bases["intl"] = server.URL
+	account := credential.Credential{ID: "intl:test-account", Region: "intl", AccessToken: "secret", RefreshToken: "must-not-leak"}
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"stream":false}`)
+	for range 2 {
+		resp, err := client.Chat(context.Background(), account, body, ChatOptions{SessionID: "stable-session"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	if len(requests) != 2 {
+		t.Fatalf("requests = %d, want 2", len(requests))
+	}
+	first := requests[0]
+	if first.Get("User-Agent") != userAgentIntlCLI || first.Get("X-Client-ID") != "codebuddy-cli" || first.Get("X-Client-Version") != intlCLIVersion || first.Get("X-Requested-With") != "XMLHttpRequest" || first.Get("Origin") != server.URL || first.Get("Referer") != server.URL+"/" {
+		t.Fatalf("intl CLI headers mismatch: %#v", first)
+	}
+	if first.Get("X-Refresh-Token") != "" || first.Get("X-No-User-Id") != "1" || first.Get("X-No-Enterprise-Id") != "1" || first.Get("X-No-Department-Info") != "1" {
+		t.Fatalf("intl account fallback headers mismatch: %#v", first)
+	}
+	if first.Get("X-Device-Token") != "" {
+		t.Fatalf("intl request without device token unexpectedly sent it: %q", first.Get("X-Device-Token"))
+	}
+	conversationID := first.Get("X-Conversation-ID")
+	if conversationID == "" || conversationID != requests[1].Get("X-Conversation-ID") {
+		t.Fatalf("conversation IDs are missing or unstable: %q, %q", conversationID, requests[1].Get("X-Conversation-ID"))
+	}
+	for _, name := range []string{"X-Conversation-ID", "X-Conversation-Request-ID", "X-Conversation-Message-ID", "X-Request-ID", "X-Root-Request-ID", "X-Trace-ID"} {
+		for _, headers := range requests {
+			if _, err := uuid.Parse(headers.Get(name)); err != nil {
+				t.Fatalf("%s is not a UUID: %q", name, headers.Get(name))
+			}
+		}
+	}
+	for _, name := range []string{"X-Conversation-Request-ID", "X-Conversation-Message-ID", "X-Request-ID"} {
+		if requests[0].Get(name) == requests[1].Get(name) {
+			t.Fatalf("%s was reused across requests", name)
+		}
+	}
+	if len(first.Get("X-Conversation-Message-ID")) != 32 || strings.Contains(first.Get("X-Conversation-Message-ID"), "-") {
+		t.Fatalf("X-Conversation-Message-ID must be 32-char hyphenless UUID: %q", first.Get("X-Conversation-Message-ID"))
+	}
+}
+
+func TestChatSendsOptionalInternationalDeviceToken(t *testing.T) {
+	var headers []string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers = append(headers, r.Header.Get("X-Device-Token"))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+	client := New(time.Second)
+	client.HTTP = server.Client()
+	client.Bases["intl"] = server.URL
+	account := credential.Credential{ID: "intl:token-account", Region: "intl", UID: "token-user", AccessToken: "secret", DeviceToken: "v3:account-token"}
+	for range 2 {
+		resp, err := client.Chat(context.Background(), account, []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"stream":false}`), ChatOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	if len(headers) != 2 || headers[0] != "v3:account-token" || headers[1] != "v3:account-token" {
+		t.Fatalf("device token headers = %#v", headers)
+	}
+}
+
+func TestIntlDeviceTokenSourcesPriorityAndRotation(t *testing.T) {
+	dir := t.TempDir()
+	single := filepath.Join(dir, "token.txt")
+	if err := os.WriteFile(single, []byte("v3:file-token\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := New(time.Second)
+	account := credential.Credential{ID: "intl:u1", Region: "intl", UID: "u1", DeviceToken: "v3:account-token"}
+
+	client.IntlDeviceTokenFile = single
+	if got, err := client.intlDeviceToken(account); err != nil || got != "v3:file-token" {
+		t.Fatalf("file token = %q, %v", got, err)
+	}
+	if err := os.WriteFile(single, []byte("v3:rotated-token\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := client.intlDeviceToken(account); err != nil || got != "v3:rotated-token" {
+		t.Fatalf("rotated file token = %q, %v", got, err)
+	}
+
+	client.IntlDeviceToken = "v3:env-token"
+	if got, err := client.intlDeviceToken(account); err != nil || got != "v3:env-token" {
+		t.Fatalf("environment token did not override file: %q, %v", got, err)
+	}
+	client.IntlDeviceToken = ""
+
+	tokens := filepath.Join(dir, "tokens")
+	if err := os.MkdirAll(tokens, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tokens, "u1.txt"), []byte("v3:u1-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tokens, "u2"), []byte("v3:u2-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client.IntlDeviceTokenFile = tokens
+	if got, err := client.intlDeviceToken(account); err != nil || got != "v3:u1-token" {
+		t.Fatalf("uid .txt token = %q, %v", got, err)
+	}
+	other := account
+	other.UID = "u2"
+	if got, err := client.intlDeviceToken(other); err != nil || got != "v3:u2-token" {
+		t.Fatalf("uid plain token = %q, %v", got, err)
+	}
+	missing := account
+	missing.UID = "u3"
+	if got, err := client.intlDeviceToken(missing); err != nil || got != "v3:account-token" {
+		t.Fatalf("missing uid leaked another account token or skipped credential fallback: %q, %v", got, err)
+	}
+	noToken := missing
+	noToken.DeviceToken = ""
+	if got, err := client.intlDeviceToken(noToken); err != nil || got != "" {
+		t.Fatalf("missing token should be omitted: %q, %v", got, err)
+	}
+
+	client.IntlDeviceTokenFile = filepath.Join(dir, "missing.txt")
+	if got, err := client.intlDeviceToken(account); err != nil || got != "v3:account-token" {
+		t.Fatalf("missing file fallback = %q, %v", got, err)
+	}
+
+	bad := filepath.Join(dir, "bad.txt")
+	if err := os.WriteFile(bad, []byte("v3:bad\ntoken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client.IntlDeviceTokenFile = bad
+	if _, err := client.intlDeviceToken(account); err == nil {
+		t.Fatal("invalid multi-line device token was accepted")
+	}
+
+	cn := account
+	cn.Region = "cn"
+	client.IntlDeviceToken = "v3:env-token"
+	client.IntlDeviceTokenFile = ""
+	if got, err := client.intlDeviceToken(cn); err != nil || got != "" {
+		t.Fatalf("CN account unexpectedly resolved intl device token: %q, %v", got, err)
+	}
+}
+
+func TestPrepareChatRequestBodyNormalization(t *testing.T) {
+	t.Run("developer role promoted and leading systems merged", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "m",
+			"stream": false,
+			"stream_options": null,
+			"temperature": null,
+			"max_tokens": null,
+			"max_completion_tokens": 2048,
+			"reasoning_effort": "off",
+			"reasoning_summary": "auto",
+			"tools": [],
+			"tool_choice": "auto",
+			"parallel_tool_calls": true,
+			"messages": [
+				{"role": "developer", "content": [{"type": "text", "text": "rule-1"}]},
+				{"role": "system", "content": "rule-2"},
+				{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "text", "text": "!"}]},
+				{"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}]},
+				{"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}]},
+				{"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "ok1"}]},
+				{"role": "tool", "tool_call_id": "c2", "content": null}
+			]
+		}`)
+		got, err := prepareChatRequestBody(raw, 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(got, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out["stream"] != true || out["max_tokens"] != float64(2048) {
+			t.Fatalf("stream/max_tokens mismatch: %s", got)
+		}
+		for _, dropped := range []string{"max_completion_tokens", "temperature", "reasoning_effort", "reasoning_summary", "tools", "tool_choice", "parallel_tool_calls"} {
+			if _, exists := out[dropped]; exists {
+				t.Fatalf("field %s should have been dropped: %s", dropped, got)
+			}
+		}
+		streamOpts := out["stream_options"].(map[string]any)
+		if streamOpts["include_usage"] != true {
+			t.Fatalf("stream_options = %#v", streamOpts)
+		}
+		msgs := out["messages"].([]any)
+		if len(msgs) != 5 {
+			t.Fatalf("messages len = %d, want 5: %s", len(msgs), got)
+		}
+		first := msgs[0].(map[string]any)
+		if first["role"] != "system" || first["content"] != "rule-1\n\nrule-2" {
+			t.Fatalf("first message = %#v", first)
+		}
+		user := msgs[1].(map[string]any)
+		if user["content"] != "hi!" {
+			t.Fatalf("user content = %#v", user["content"])
+		}
+		assistant := msgs[2].(map[string]any)
+		calls := assistant["tool_calls"].([]any)
+		if assistant["content"] != "" || len(calls) != 2 {
+			t.Fatalf("merged assistant = %#v", assistant)
+		}
+		if msgs[3].(map[string]any)["content"] != "ok1" || msgs[4].(map[string]any)["content"] != "" {
+			t.Fatalf("tool messages = %#v %#v", msgs[3], msgs[4])
+		}
+	})
+
+	t.Run("later system message promoted without losing order", func(t *testing.T) {
+		raw := []byte(`{"model":"m","messages":[{"role":"user","content":"u1"},{"role":"developer","content":"sys"}]}`)
+		got, err := prepareChatRequestBody(raw, 8192)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out struct {
+			MaxTokens int `json:"max_tokens"`
+			Messages  []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(got, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.MaxTokens != 8192 || len(out.Messages) != 2 || out.Messages[0].Role != "system" || out.Messages[0].Content != "sys" || out.Messages[1].Role != "user" {
+			t.Fatalf("unexpected promoted output: %+v", out)
+		}
+	})
+
+	t.Run("null tool_choice dropped and explicit stream_options false preserved", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "m",
+			"stream_options": {"include_usage": false},
+			"reasoning_effort": "high",
+			"tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+			"tool_choice": null,
+			"messages": [{"role": "user", "content": "hi"}]
+		}`)
+		got, err := prepareChatRequestBody(raw, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(got, &out); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := out["tool_choice"]; exists {
+			t.Fatalf("null tool_choice was not dropped: %s", got)
+		}
+		if _, exists := out["max_tokens"]; exists {
+			t.Fatalf("max_tokens invented without catalog limit: %s", got)
+		}
+		if out["reasoning_effort"] != "high" {
+			t.Fatalf("explicit reasoning_effort lost: %s", got)
+		}
+		if out["stream_options"].(map[string]any)["include_usage"] != false {
+			t.Fatalf("explicit stream_options.include_usage=false was overwritten: %s", got)
+		}
+	})
+}
+
+func TestReadUpstreamErrorBodyParsesStringAndNumericCodes(t *testing.T) {
+	for _, payload := range []string{
+		`{"code":11128,"msg":"request illegal"}`,
+		`{"code":"11128","msg":"request illegal"}`,
+		`{"error":{"code":"11115","message":"prompt too long"}}`,
+	} {
+		resp := &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(payload)),
+		}
+		err := readUpstreamError(resp)
+		upstream, ok := err.(*UpstreamError)
+		if !ok || (upstream.Code != 11128 && upstream.Code != 11115) {
+			t.Fatalf("payload=%s parsed=%#v", payload, err)
+		}
+	}
+}
+
+func TestChatGeneratesFreshConversationWithoutSession(t *testing.T) {
+	first, err := conversationHeaders("intl:test-account", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := conversationHeaders("intl:test-account", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstID, secondID := first.Get("X-Conversation-ID"), second.Get("X-Conversation-ID")
+	if firstID == "" || firstID == secondID {
+		t.Fatalf("conversation IDs were not generated independently: %q, %q", firstID, secondID)
+	}
+	for _, id := range []string{firstID, secondID} {
+		if _, err := uuid.Parse(id); err != nil {
+			t.Fatalf("conversation ID is not a UUID: %q", id)
+		}
+	}
 }
 
 func TestOAuthStartAndPendingPoll(t *testing.T) {

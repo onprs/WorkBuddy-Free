@@ -82,9 +82,22 @@ func (g *Gateway) selectAccount(ctx context.Context, request *http.Request, keyI
 	return account, release, nil
 }
 
+func clientSessionSeed(request *http.Request) (string, *APIError) {
+	if len(request.Header.Values("X-Session-ID")) > 1 || len(request.Header.Get("X-Session-ID")) > 256 {
+		return "", &APIError{Status: 400, Type: "invalid_request_error", Code: "invalid_session_id", Message: "X-Session-ID must be a single value of at most 256 bytes"}
+	}
+	if value := strings.TrimSpace(request.Header.Get("X-Session-ID")); value != "" {
+		return value, nil
+	}
+	if len(request.Header.Values("X-Conversation-ID")) > 1 || len(request.Header.Get("X-Conversation-ID")) > 256 {
+		return "", &APIError{Status: 400, Type: "invalid_request_error", Code: "invalid_session_id", Message: "X-Conversation-ID must be a single value of at most 256 bytes"}
+	}
+	return strings.TrimSpace(request.Header.Get("X-Conversation-ID")), nil
+}
+
 func sessionKey(request *http.Request, keyID string) [32]byte {
-	value := strings.TrimSpace(request.Header.Get("X-Session-ID"))
-	if value == "" || len(value) > 256 {
+	value, err := clientSessionSeed(request)
+	if err != nil || value == "" {
 		return [32]byte{}
 	}
 	return sha256.Sum256([]byte(keyID + "\x00" + value))

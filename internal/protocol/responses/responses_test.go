@@ -44,6 +44,43 @@ func TestParseResponsesInputToolsAndOptions(t *testing.T) {
 	}
 }
 
+func TestParseMergesParallelFunctionCallsAndAcceptsNullOptionals(t *testing.T) {
+	body := []byte(`{
+		"model": "m",
+		"store": null,
+		"tools": null,
+		"tool_choice": null,
+		"reasoning": {"effort": "max"},
+		"input": [
+			{"type": "message", "role": "user", "content": "run both"},
+			{"type": "function_call", "call_id": "c1", "name": "alpha", "arguments": "{\"x\":1}"},
+			{"type": "function_call", "call_id": "c2", "name": "beta", "arguments": "{}"},
+			{"type": "function_call_output", "call_id": "c1", "output": "ok1"},
+			{"type": "function_call_output", "call_id": "c2", "output": "ok2"}
+		]
+	}`)
+	got, stream, err := Parse(body)
+	if err != nil || stream {
+		t.Fatalf("Parse() stream=%v err=%v", stream, err)
+	}
+	var out struct {
+		Effort   string `json:"reasoning_effort"`
+		Messages []struct {
+			Role       string `json:"role"`
+			ToolCallID string `json:"tool_call_id"`
+			ToolCalls  []struct {
+				ID string `json:"id"`
+			} `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(got, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Effort != "max" || len(out.Messages) != 4 || out.Messages[1].Role != "assistant" || len(out.Messages[1].ToolCalls) != 2 || out.Messages[1].ToolCalls[0].ID != "c1" || out.Messages[1].ToolCalls[1].ID != "c2" {
+		t.Fatalf("parallel function calls were not merged into one assistant message: %s", got)
+	}
+}
+
 func TestParseRejectsUnsupportedAndDoesNotEchoInput(t *testing.T) {
 	cases := []string{
 		`{"model":"m","input":"secret","store":true}`,

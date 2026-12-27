@@ -48,8 +48,9 @@ func (g *Gateway) Complete(w http.ResponseWriter, r *http.Request, requestID, ke
 		entry.Status, entry.Result = apiErr.Status, apiErr.Code
 		WriteError(w, format.Name, apiErr)
 	}
-	if len(r.Header.Values("X-Session-ID")) > 1 || len(r.Header.Get("X-Session-ID")) > 256 {
-		fail(&APIError{Status: 400, Type: "invalid_request_error", Code: "invalid_session_id", Message: "X-Session-ID must be a single value of at most 256 bytes"})
+	sessionID, sessionErr := clientSessionSeed(r)
+	if sessionErr != nil {
+		fail(sessionErr)
 		return
 	}
 	var input struct {
@@ -98,17 +99,28 @@ func (g *Gateway) Complete(w http.ResponseWriter, r *http.Request, requestID, ke
 		fail(errNoAccount)
 		return
 	}
-	response, err := g.Provider.Chat(g.accountContext(ctx, account), account, body)
+	chatOpts := provider.ChatOptions{
+		SessionID:        sessionID,
+		DefaultMaxTokens: g.modelMaxOutputTokens(account, model),
+	}
+	response, err := g.Provider.Chat(g.accountContext(ctx, account), account, body, chatOpts)
 	if unauthorized(err) && account.RefreshToken != "" {
 		account, err = g.refresh(ctx, account)
 		if err == nil && !account.Enabled {
 			err = errNoAccount
 		}
 		if err == nil {
-			response, err = g.Provider.Chat(g.accountContext(ctx, account), account, body)
+			chatOpts.DefaultMaxTokens = g.modelMaxOutputTokens(account, model)
+			response, err = g.Provider.Chat(g.accountContext(ctx, account), account, body, chatOpts)
 		}
 	}
 	if err != nil {
+		var upstream *provider.UpstreamError
+		if errors.As(err, &upstream) {
+			g.Logger.Warn("chat_upstream_failed", "region", account.Region, "account_id", account.ID, "model", input.Model, "upstream_status", upstream.StatusCode, "upstream_code", upstream.Code)
+		} else {
+			g.Logger.Warn("chat_upstream_failed", "region", account.Region, "account_id", account.ID, "model", input.Model, "error_class", "transport_or_schema")
+		}
 		g.observeFailure(ctx, account, err)
 		fail(err)
 		return
@@ -220,9 +232,24 @@ func mapProviderError(err error) *APIError {
 		var value *APIError
 		switch upstream.StatusCode {
 		case 400:
-			value = &APIError{Status: 400, Type: "invalid_request_error", Code: "upstream_invalid_request", Message: "upstream rejected the request format or parameters"}
+			switch upstream.Code {
+			case 11128:
+				value = &APIError{Status: http.StatusBadGateway, Type: "server_error", Code: "upstream_channel_verification", Message: "upstream rejected the request during channel verification"}
+			case 11115:
+				value = &APIError{Status: 400, Type: "invalid_request_error", Code: "context_length_exceeded", Message: "request prompt exceeds upstream context length limit"}
+			case 11158:
+				value = &APIError{Status: 400, Type: "invalid_request_error", Code: "upstream_model_not_in_plan", Message: "upstream account plan does not include this model"}
+			case 11166:
+				value = &APIError{Status: 400, Type: "invalid_request_error", Code: "upstream_model_offline", Message: "upstream model is offline or unavailable"}
+			default:
+				value = &APIError{Status: 400, Type: "invalid_request_error", Code: "upstream_invalid_request", Message: "upstream rejected the request format or parameters"}
+			}
 		case 401, 403:
-			value = &APIError{Status: 502, Type: "server_error", Code: "upstream_unauthorized", Message: "upstream rejected the configured account or model permission"}
+			if upstream.StatusCode == 403 && upstream.Code == 11140 {
+				value = &APIError{Status: 502, Type: "server_error", Code: "upstream_account_restricted", Message: "upstream restricted this account from model requests"}
+			} else {
+				value = &APIError{Status: 502, Type: "server_error", Code: "upstream_unauthorized", Message: "upstream rejected the configured account or model permission"}
+			}
 		case 402:
 			value = &APIError{Status: 429, Type: "rate_limit_error", Code: "upstream_quota_exhausted", Message: "upstream reported exhausted account quota"}
 		case 404:
