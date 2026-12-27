@@ -78,7 +78,7 @@ Manager 的账号页、仪表盘与统计页把取数失败和空结果拆开；
 - Chat 对 tool choice、并行调用、`stream_options.include_usage`、reasoning 字段、多模态、max output 和消息内容块的全面支持；本次仅验证了 `qwen4-max` 的普通 Chat、SSE、字符串 `tool_choice:"required"` 和一轮工具结果回传。
 - 上游 SSE 是否有 `event:`、空行之外心跳、CRLF、跨行 data、粘帧和末尾 usage 变体。
 - 凭据刷新是否轮换 refresh token、何种 401 可恢复、并发刷新冲突语义。
-- 国际区 OAuth、模型端点、模型目录和 Chat 的真实账号兼容性；其中 `workbuddy-ai` / `www.workbuddy.ai` 目前只有第三方源码和 TLS Mock 证据，真实 OAuth 成功待用户登录验证。
+- 国际区 OAuth、模型端点、模型目录和 Chat 的真实账号兼容性；其中 `workbuddy-ai` / `www.workbuddy.ai` 已通过 TLS Mock 观察 profile 请求行为，但没有真实账号通过授权。2026-12-27 用户尝试登录时官方页面明确显示 `Account Access Restricted`，并写明 `Your account is temporarily unavailable due to security policy restrictions. Please contact Tencent Cloud Support for assistance.`；需账号持有者联系官方支持或在官方恢复后重新授权，不能绕过该上游安全状态。网关数据库没有新增国际账号，未发出真实国际模型/Chat 请求。
 - 其他真实账号请求、额度统计和连接池性能；本次仅观察到 `qwen4-max` 的单次真实请求 usage 与网关日志 TTFT，未做性能基准。
 
-国内账号的上述一次实机结果仅证明该账号、该时间点和该客户端请求形状；国际区域、其他账号、模型能力漂移、额度口径和上游官方稳定性仍不能标注为全面验证。
+国内账号的上述一次实机结果仅证明该账号、该时间点和该客户端请求形状；国际区域账号当前被官方限制登录，故尚无国际实机协议结果；其他账号、模型能力漂移、额度口径和上游官方稳定性也不能标注为全面验证。
