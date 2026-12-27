@@ -1,0 +1,61 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoadCreatesPrivateStableSecrets(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WG_ADMIN_ADDR", "127.0.0.1:18080")
+	t.Setenv("WG_API_ADDR", "127.0.0.1:18081")
+	t.Setenv("WG_DATA_DIR", dir)
+	t.Setenv("WG_ADMIN_KEY", "")
+	t.Setenv("WG_API_KEY", "")
+	t.Setenv("WG_MASTER_KEY", "")
+	first, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.AdminKey != second.AdminKey || len(first.MasterKey) != 32 || string(first.MasterKey) != string(second.MasterKey) {
+		t.Fatal("generated secrets are not stable across starts")
+	}
+	for _, name := range []string{"admin.key", "master.key"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("%s mode = %v, %v", name, info, err)
+		}
+	}
+}
+
+func TestLoadRejectsSharedAdminAndModelKey(t *testing.T) {
+	t.Setenv("WG_ADMIN_ADDR", "127.0.0.1:18080")
+	t.Setenv("WG_API_ADDR", "127.0.0.1:18081")
+	t.Setenv("WG_DATA_DIR", t.TempDir())
+	shared := "0123456789abcdef0123456789abcdef"
+	t.Setenv("WG_ADMIN_KEY", shared)
+	t.Setenv("WG_API_KEY", shared)
+	if _, err := Load(); err == nil {
+		t.Fatal("management and model API accepted the same secret")
+	}
+}
+
+func TestLoadRejectsShortAdminKeyAndBadMasterKey(t *testing.T) {
+	t.Setenv("WG_ADMIN_ADDR", "127.0.0.1:18080")
+	t.Setenv("WG_API_ADDR", "127.0.0.1:18081")
+	t.Setenv("WG_DATA_DIR", t.TempDir())
+	t.Setenv("WG_ADMIN_KEY", "short")
+	if _, err := Load(); err == nil {
+		t.Fatal("short administrator key accepted")
+	}
+	t.Setenv("WG_ADMIN_KEY", "0123456789abcdef0123456789abcdef")
+	t.Setenv("WG_MASTER_KEY", "bad")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid master key accepted")
+	}
+}

@@ -1,0 +1,76 @@
+# 参考项目调研记录
+
+## 范围与方法
+
+本报告基于固定提交阅读 README、许可证文件、项目结构及与 OAuth、模型目录、Chat/SSE、账号持久化和管理 UI 直接相关的源码。没有运行参考项目、调用真实账号或模型服务，也没有复用代码。仓库行为只代表列出的提交，不保证代表上游平台当前行为。
+
+证据标签：**已核对**表示官方文档或固定提交的可读源码直接给出；**推断**表示从多个源码点归纳；**待验证**表示当前缺少运行时证据或真实授权环境。
+
+## 参考项目
+
+| 项目 | 固定版本 | 许可证核对 | 可借鉴范围 |
+|---|---|---|---|
+| [CangShui/workbuddy-gateway](https://github.com/CangShui/workbuddy-gateway/tree/f479538f542c1b2bb240b74d57eefdee12c3e969) | `f479538f542c1b2bb240b74d57eefdee12c3e969`（2026-12-25） | GitHub API 无 SPDX 许可证元数据；仓库树未发现 LICENSE 文件。**未确认许可证**，不复制其源码。 | 地区 profile、SSE 粘帧处理、Chat/Responses/Messages 转译、请求错误语义、动态目录思路。
+| [EchoPing07/Buddy-2API-Go](https://github.com/EchoPing07/Buddy-2API-Go/tree/7d52a1c1dfa969bb4f6752fa75c7807dde9b76bc) | `7d52a1c1dfa969bb4f6752fa75c7807dde9b76bc`（2026-12-08） | 仓库 `LICENSE.txt` 为 MIT。 | 模块边界、批量导入逐条结果、账号去重、SQLite 元数据、Docker 非 root 部署。
+| [ithtelab/workbuddy-manager](https://github.com/ithtelab/workbuddy-manager/tree/9b6c8f0adc6b9e1ae125429c2858d4dcc6abbbc0) | `9b6c8f0adc6b9e1ae125429c2858d4dcc6abbbc0`（2026-12-27） | `LICENSE` 正文为 MIT 并含第三方声明；GitHub 页面展示 `Other`，原因未核实。 | 账号状态及失败/空态区分、批量结果反馈、来源与统计口径标注。只借鉴交互原则，不复制 UI 代码、文案或素材。
+| [holtwood-projects/wb2api](https://github.com/holtwood-projects/wb2api/tree/9884850a78657bcd6a8ebbfc64a7ca6af3251564) | `9884850a78657bcd6a8ebbfc64a7ca6af3251564`（2026-12-19） | README/NOTICE 声明 MIT；NOTICE 同时列出 CLIProxyAPI 与 workbuddy-cliproxy。 | context 取消、传输层与协议层分离、Mock SSE、流式转发和工具分片累积、明确缓存证据边界。
+
+项目自身独立实现；没有从上述仓库复制代码、配置、凭据、用户界面或静态模型表。EchoPing07 与 holtwood 项目有 MIT 许可，但“可许可”不构成“必须复用”。Manager 的 UI 还声明使用 linux-do/cdk 改编；本项目不复用该 UI。CangShui 许可未确认，故只把公开行为作为研究线索，不采用其代码。
+
+## WorkBuddy / CodeBuddy 区域与接口
+
+### 可确认内容
+
+- [腾讯 CodeBuddy IAM 文档](https://www.workbuddy.cn/docs/cli/iam)列出海外（默认）、中国（`CODEBUDDY_INTERNET_ENVIRONMENT=internal`）、iOA、专享版（`cloudhosted`）及私有化（`selfhosted`）等环境。该文档描述 CLI 的身份环境选择，未公开给出本项目所需全部 token/OAuth/Chat API 契约。
+- [EchoPing07 固定提交的配置实现](https://github.com/EchoPing07/Buddy-2API-Go/blob/7d52a1c1dfa969bb4f6752fa75c7807dde9b76bc/internal/config/config.go)把 `cn` 指向 `copilot.tencent.com`，把 `global` 指向 `www.codebuddy.ai`；另有源码中 `X-Domain` 固定值与配置区域不一致的实现，说明不能无审查照搬。
+- [holtwood 固定提交的 OAuth 实现](https://github.com/holtwood-projects/wb2api/blob/9884850a78657bcd6a8ebbfc64a7ca6af3251564/core/oauth.go)和 CangShui 参考源码展示了以下端点形状：`POST /v2/plugin/auth/state?platform=...`、`GET /v2/plugin/auth/token?state=...`、`GET /v2/plugin/login/account?state=...`、`POST /v2/plugin/auth/token/refresh`。包络包含 `{code,msg,data}`；参考代码把 `data.expiresIn` 按相对秒转换为 Unix 到期时间，登录未完成样例业务码为 `11217`。
+- 两份固定提交分别展示国内/国际 host、platform 与 UA 的不同版本；CangShui 的 profile 对照为国内 `copilot.tencent.com`/`CLI` 与国际 `www.workbuddy.ai`/`workbuddy-ai`。此处是参考源码事实，不等于已由平台正式发布的稳定 API。
+- [CangShui 的模型目录源码](https://github.com/CangShui/workbuddy-gateway/blob/f479538f542c1b2bb240b74d57eefdee12c3e969/models.go)读取 `/v3/config` 和 `/v2/enterprises/personal/models`，从 `models[]`抽取模型字段，缓存成功目录并在目录获取失败时保留缓存。其他参考实现存在静态模型清单，目录内容随版本变化，不能把其列表当作现时全集。
+- 公开的 [CodeBuddy HTTP API Beta 文档](https://www.workbuddy.cn/docs/cli/http-api)针对 CLI 的本地 HTTP API；其用途和账号 OAuth 转网关 API 不同，不能据此宣称本项目的上游反代接口得到官方支持。
+
+### Chat、SSE、工具与推理
+
+- 参考实现把下游 Chat 请求送往 `/v2/chat/completions`，以 SSE 读取；非流式下游可在网关本地聚合。上游 body 是否接受非流式、客户端头、工具 schema 与各种错误码有实现/版本差异，尚未在本项目环境验证。
+- [wb2api 的 SSE reader](https://github.com/holtwood-projects/wb2api/blob/9884850a78657bcd6a8ebbfc64a7ca6af3251564/core/sse.go)按 data 行读取并忽略 event 行；单独读取是证据，不证明所有上游响应都不会含 event、注释或粘帧。工具调用应按 `index` 拼接工具身份与 arguments 增量；工具结果由客户端在下一轮作为 tool 消息提交。
+- CangShui 的 [上游 SSE 处理](https://github.com/CangShui/workbuddy-gateway/blob/f479538f542c1b2bb240b74d57eefdee12c3e969/upstream_sse.go)指出同一行可能包含多个连续 JSON 对象，并识别上游错误事件；项目实现将对单对象、粘帧、错误帧和终止帧分别测试。
+- Chat、Responses、Anthropic Messages 的转换由 CangShui 的 `responses.go`、`messages.go` 等实现展示；这不证明所有能力在所有模型/区域有效。本 Phase 1 只实现 OpenAI Chat Completions；不伪造 Responses、Messages、reasoning 或多模态支持。
+- `reasoning_content` 在参考 SSE 样例中出现，但上游支持范围/计费字段与地区差异需要凭真实授权样本确认。MVP 对其进行可选透传，不声称具有跨模型 reasoning 保证。
+
+## 持久化、账号与调度
+
+- EchoPing07 把上游账号 token 文件存放在数据目录，而 SQLite 保存 API key、请求日志和账号池状态等元数据；其账号文件模式与本项目期望的加密数据库方案不同。具体参见固定提交的 [`store.go`](https://github.com/EchoPing07/Buddy-2API-Go/blob/7d52a1c1dfa969bb4f6752fa75c7807dde9b76bc/internal/store/store.go) 和 [`accounts.go`](https://github.com/EchoPing07/Buddy-2API-Go/blob/7d52a1c1dfa969bb4f6752fa75c7807dde9b76bc/internal/auth/accounts.go)。
+- EchoPing 的导入包标明 format/version、支持批量逐条处理并以 UID 去重；账号调度支持区域过滤、模型冷却和 session 粘性。账号调度和重试策略复杂度高于 Phase 1 单账号闭环，本项目不直接照搬。
+- `wb2api/core/rotate.go` 采用有界账号快照、round-robin/fill-first 和 session affinity；其 affinity 注释承认 session 字段只是 best-effort 线索。Phase 1 不启用多账号调度。
+- 两个有完整源码的管理参考把凭据以文件方式管理；本项目改为加密保存，并将密钥文件与 SQLite 分离。API Key 只保存哈希，创建时仅显示一次。
+- OAuth refresh 并发合并的动机在 TokenStore 代码中可见；Phase 1 对单账号刷新使用单飞锁，避免并发 401 导致 refresh token 竞争。账号池失败分类、429 冷却和自动换号留到 Phase 3。
+
+## Web 管理交互
+
+Manager 的账号页、仪表盘与统计页把取数失败和空结果拆开；部分失败保留已有数据并显示持续提示；批量操作按条返回成功/失败；搜索未命中与无账号有不同操作指引。仪表盘将连接/凭据/额度未知作为独立状态，并注明统计口径与数据来源。
+
+本项目沿用这些**通用信息架构经验**：失败不得渲染为零/暂无；批量导入逐记录提供状态和原因；凭据默认掩码且不得出现在普通日志；实时、缓存、未知和不可用必须区分。Phase 1 尚无 WebUI，管理 JSON API 是临时的核心维护入口；Phase 2 以自建 Vue 3 UI 调用它。
+
+## 结论与未确认事项
+
+### Phase 1 已采用的结论
+
+1. 使用标准库 `net/http`、`database/sql`、纯 Go SQLite driver 与 `slog`；不依赖 Gin、Redis、CGO 或独立数据库服务。
+2. 通过区域 profile 单独维护 host/platform；凭据携带 region，不根据未签名 JWT 的域名伪造可信授权结论。
+3. 统一内部 `Credential`；Importer 接受已观察到的字段命名变体，并拒绝缺 access token 的记录。
+4. SQLite 仅存加密后的 credential、API-key hash、账号状态元数据。master key 单独写入 0600 数据文件或从环境变量提供。
+5. Chat 上游响应逐 SSE frame 转发；非流式模式才聚合。任何已发往下游的流不可重放。
+6. 模型目录通过已观察到的目录端点获取并短期缓存；缓存不可用且上游失败时返回失败，不返回静态假列表。
+7. 默认不记录请求/响应正文、Authorization、Cookies、Token、API Key 或代理密码。只记录 request ID、model、状态码、耗时和错误分类。
+
+### 尚待验证
+
+- 国内与国际区域的当前 OAuth platform、请求头、UA、TLS/代理需求及授权 URL 交互。
+- `11217` 之外错误码及 HTTP 状态组合；账号查询端点在各区域是否可选，JWT claim 格式变化。
+- `/v3/config` 对不同账号/区域的精确响应 schema、缓存头及访问权限。
+- Chat 对 tool choice、并行调用、`stream_options.include_usage`、reasoning 字段、多模态、max output 和消息内容块的实际支持。
+- 上游 SSE 是否有 `event:`、空行之外心跳、CRLF、跨行 data、粘帧和末尾 usage 变体。
+- 凭据刷新是否轮换 refresh token、何种 401 可恢复、并发刷新冲突语义。
+- 国际版是否可用与国内相同的模型端点/目录；模型 ID 和能力不断变更。
+- 真实账号请求、额度统计、TTFT 和连接池性能。当前工作区无授权凭据，本报告没有做真实服务调用。
+
+在取得获授权测试账号和可公开的脱敏请求样本前，上述条目不能被文档或 UI 标注为“官方已验证”。

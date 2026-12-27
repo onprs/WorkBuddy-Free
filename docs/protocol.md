@@ -1,0 +1,90 @@
+# 协议设计与验证边界
+
+## Phase 1 实现矩阵
+
+| 下游入口 | Phase 1 行为 | 未支持时行为 |
+|---|---|---|
+| `GET /health` | 管理端健康与版本状态；账号可为空 | N/A |
+| `GET /v1/models` | 从已授权账号读取实时目录并短期缓存 | 未授权/目录不可用且无缓存时返回结构化错误，不提供硬编码目录 |
+| `POST /v1/chat/completions` | OpenAI Chat JSON；上游 SSE；下游 `stream=true` 逐帧转发，`stream=false` 聚合 | 不支持参数/内容块明确返回 400 或 501 |
+| `POST /v1/responses` | 不在 Phase 1 内 | 404/501，不能返回 Chat 形状伪装成功 |
+| `POST /v1/messages` | 不在 Phase 1 内 | 404/501，不能返回 OpenAI 形状伪装成功 |
+| `POST /v1/messages/count_tokens` | 不在 Phase 1 内 | 明确未实现；禁止估算 token |
+
+API 服务默认要求 API Key。`GET /health`不要求模型 key，但位于管理 listener；管理端口与模型端口独立配置。
+
+## 区域 profile
+
+| 区域 | 候选上游 base | OAuth platform | 证据级别 |
+|---|---|---|---|
+| 中国 `cn` | `https://copilot.tencent.com` | `CLI` | 多个参考源码观察；不是此项目真实账号验证 |
+| 国际 `intl` | `https://www.workbuddy.ai` | `workbuddy-ai` | CangShui 固定提交的 profile；不是官方公开 OAuth API 文档 |
+
+区域必须来自用户选择或可识别的 credential metadata。未知区域不静默把一个不兼容的 token 迁移到另一站点。每个 profile 配置独立 host、platform 和 UA；初始版本只采用简单请求头，不发送 refresh token 给 Chat、不伪造设备标识。上游验证成功前，base URL 仅可由测试配置切到 Mock Server；生产配置不得从用户模型请求字段指定任意目标 host。
+
+## OAuth 形状
+
+观察到的参考接口：
+
+```http
+POST /v2/plugin/auth/state?platform=CLI
+Content-Type: application/json
+
+{}
+```
+
+```json
+{"code":0,"msg":"","data":{"state":"...","authUrl":"https://..."}}
+```
+
+用户在自己的浏览器打开 `authUrl` 完成授权；服务端不需要浏览器或扫码程序。之后：
+
+```http
+GET /v2/plugin/auth/token?state=<opaque-state>
+GET /v2/plugin/login/account?state=<opaque-state>
+Authorization: Bearer <accessToken>
+```
+
+参考代码观察到 pending 业务码 `11217`；成功 token 字段常见 `accessToken`、`refreshToken`、`expiresIn`、`refreshExpiresIn`、`domain`。`expiresIn`按相对秒处理。账号查询失败不应假造成功授权：可导入缺少 profile 的凭据，但模型调用身份是否充足要由上游响应确定。OAuth `state`/cookie jar 只保存在内存，超时清理，不写入日志/SQLite。
+
+刷新参考形状：`POST /v2/plugin/auth/token/refresh`，JSON `{}`，Header `X-Refresh-Token` 和区域/账号信息；仅收到合法成功 envelope 与非空 access token 后更新。刷新请求单飞。不得在 log 或错误中输出完整 refresh token。
+
+## 模型目录
+
+观察到的目录端点：`GET /v3/config`，目录大体包含 `models[]`；部分代码还读取 `/v2/enterprises/personal/models`。只有被解析成功的有效项进入目录 cache。缓存以 region/account scope 隔离，短 TTL；刷新失败可读尚未过期的已验证缓存，并在响应中可选提供 `stale` 元信息。首次读取失败无缓存返回 502/503，不 fallback 静态名单。
+
+OpenAI `GET /v1/models` 输出只包含上游实际提供的模型 ID 和实际识别的字段；未得到上下文长度/能力时省略，不填虚构上限。
+
+## Chat 请求
+
+请求必须为 JSON object，`model` 非空，`messages` 非空 array，`stream` 为可选 bool。支持的消息字段与限制由 Phase 1 handler 校验；MVP 只保证常见文本消息、`system`/`developer`/`user`/`assistant` 和工具结果 `tool` 角色，工具声明和 assistant `tool_calls` 保留原结构。未知媒体类型、非文本多模态块或无法保真字段显式拒绝，不 silently drop。
+
+暂不支持的请求参数不能被伪造为有效语义；Phase 1 先原样传递通过约束的上游字段，再靠 Mock Server 测试请求形状。除必要的 `stream=true` 适配（若实测上游要求流式）外，不主动重写 system prompt、身份文本、思考档位或 tool schema。真实上游是否接受非流式请求尚未确认；如果 Mock/真实样本证明上游必须 SSE，网关会只改顶层 `stream` 并保留原下游 stream 意图。
+
+## SSE
+
+SSE parser 识别 data 行、空事件分隔、CRLF、`[DONE]`、上游 `error` envelope、EOF 与读取错误。event 注释/ID/未知字段不会变成模型正文。遇到多行 data 时按 SSE 规则以 `\n` 合并，不能把 JSON 内字符串中的括号当帧边界。粘在同一行的多个 JSON 只有在 JSON decoder 连续读到多个完整顶层对象时才可拆，不能靠大括号字符串扫描。
+
+- `stream=true`：响应头为 `text/event-stream`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`。每帧读出后立即 flush；取消 context 后停止读取 upstream；不聚合整个正文。
+- `stream=false`：逐帧收集文本、reasoning_content、tool call fragments 和最后实际 usage。tool calls 用上游 `index` 组装，arguments 按顺序拼接。没有真实 usage 则省略 usage，不估算。
+- 上游错误发生于响应头前时，映射为 OpenAI error JSON 与适当 HTTP 状态；流开始后转为 SSE error event，并且不输出成功结束符 `[DONE]`。
+- `[DONE]` 是上游终止标志，需传给流客户端一次；重复结束帧不得重复发送。流式发送之后不重试，避免重复计费或重复执行工具。
+- 单行或完整 SSE 事件超过 4 MiB、JSON 帧损坏或上游读取失败时，发送通用 SSE error 并终止，不发送 `[DONE]`；客户端取消时停止读上游。不输出上游正文到日志。上游空字符串的 `finish_reason` 在转发前规范为 `null`，delta 中的 null/空字符串/空数组/空对象字段会省略；其他字段保持 JSON 语义。
+
+## 工具调用与多轮
+
+Tool Calling 依靠 Chat 原生字段：`tools`、`tool_choice`、`parallel_tool_calls`、`choices[].delta.tool_calls`、`finish_reason=tool_calls`。MVP 保留多个 `index` 的并行调用及分片 `id`、`function.name`、`function.arguments`；不在网关执行工具。客户端调用工具后，把原 tool call 和 tool result 按 OpenAI 对话协议回传，网关将整段对话作为下一次请求转发。多轮语义不依赖服务端会话存储。
+
+## 错误语义
+
+- malformed JSON、缺 model/messages、无效流参数：400。
+- 缺少或无效 API Key：401 `authentication_error`。
+- disabled/unknown key：401，不透露 key 是否存在。
+- 没有启用 credential：503 `no_available_account`（管理 API 返回空列表是正常状态）。
+- unsupported content/parameter：400 `unsupported_feature`（本项目实现不完整时可 501）。
+- 上游 OAuth/模型目录/Chat 失败：502 或按可安全透传的 429/503 映射；Retry-After 可作为响应头保留。错误 body 限长，日志只记录状态和类别。
+- 客户端取消：结束 handler 并取消上游 context，不尝试 retry。
+
+## 实证限制
+
+当前工作区无授权 token，不调用真实上游。Mock Server 可验证 request path、headers、envelope、SSE、tool fragments、usage、HTTP error、业务 error、401 refresh 和 context cancellation；它只能证明本项目实现的自洽性，不能证明腾讯平台接受、模型工具行为正确或额度 usage 口径正确。真实账号验收需之后在用户获授权的环境完成并记录脱敏样本。
