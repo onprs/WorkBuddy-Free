@@ -4,11 +4,11 @@
 
 主要功能包括：
 
-- 浏览器 OAuth 登录授权（中国区 / 国际区）与多格式 JSON 凭据导入导出
-- 多账号管理、状态检测、自动刷新、每日签到、额度查询与耗尽自动恢复
-- 动态模型目录聚合、模型启用控制与别名映射
-- 轮询（Round Robin）与最少并发（Least Connections）调度、并发限制及会话粘性
-- API Key 管理、请求日志与统计概览、出站代理配置（直连 / HTTP(S) / SOCKS5 / SOCKS5h）
+- 浏览器 OAuth 登录授权（中国区 / 国际区）、失效账号快捷重新授权与多格式 JSON 凭据导入导出
+- 多账号管理、分组与标签、状态检测、自动刷新、每日签到、额度感知耗尽标记与恢复
+- 动态模型目录聚合（含识图、推理、工具调用能力标注）、模型启用控制与别名映射
+- 轮询、最少并发、最早到期优先与按剩余积分加权调度，支持跨号自动故障切换与会话粘性模式
+- API Key 按区域与分组/标签隔离、请求日志与统计概览、运维健康指标与出站代理配置（直连 / HTTP(S) / SOCKS5 / SOCKS5h）
 
 ## Docker Compose 部署
 
@@ -26,11 +26,12 @@
    - 模型 API Base URL：`http://127.0.0.1:8081/v1`
    - 健康检查：<http://127.0.0.1:8080/health>
 
-3. 本地回环访问默认无需设置管理员密码，打开管理后台即可直接使用。如通过 HTTPS 反向代理对外开放管理后台，请在项目根目录 `.env` 文件中启用登录保护与安全 Cookie 并重启容器：
+3. 本地回环访问默认无需设置管理员密码，打开管理后台即可直接使用。如通过 HTTPS 反向代理对外开放管理后台，请在项目根目录 `.env` 文件中启用登录保护、安全 Cookie 及可信代理网段并重启容器：
 
    ```env
    WG_ADMIN_AUTH=true
    WG_ADMIN_COOKIE_SECURE=true
+   WG_TRUSTED_PROXIES=127.0.0.1,::1,172.16.0.0/12
    ```
 
    重启容器使配置生效：
@@ -66,7 +67,7 @@
 
 ## API Key 与调用示例
 
-系统默认未内置模型调用密钥。请在管理后台 **API 密钥** 页面创建密钥（完整密钥仅在创建时显示一次），或通过环境变量 `WG_API_KEY`（至少 32 字节）配置静态密钥。
+系统默认未内置模型调用密钥。请在管理后台 **API 密钥** 页面创建密钥（完整密钥仅在创建时显示一次），支持为每把密钥限定可调度的区域（`cn` / `intl`）与账号分组/标签（默认不限），也可通过环境变量 `WG_API_KEY`（至少 32 字节）配置静态密钥。
 
 请求鉴权支持 `Authorization: Bearer <key>` 与 `x-api-key: <key>`。
 
@@ -84,13 +85,13 @@ curl http://127.0.0.1:8081/v1/chat/completions \
 
 | 接口 | 支持范围 |
 |---|---|
-| `GET /v1/models` | 动态聚合当前可用账号的模型列表，支持启停控制与别名映射 |
-| `POST /v1/chat/completions` | 流式 / 非流式文本多轮对话、`reasoning_content` 透传、并行工具调用与回传、usage 返回 |
-| `POST /v1/responses` | 文本输入与指令、function tools、工具调用与结果回传、流式事件与 usage |
-| `POST /v1/messages` | 文本多轮对话、Tool Use / Tool Result、并行工具事件与 usage |
+| `GET /v1/models` | 动态聚合当前 API Key 权限范围内可用账号的模型列表、能力标注（识图 / 推理 / 工具调用），支持启停控制与别名映射 |
+| `POST /v1/chat/completions` | 流式 / 非流式文本与图片（`image_url`，支持 base64 与 HTTP(S) 链接）多轮对话、`reasoning_content` 透传、并行工具调用与回传、usage 返回 |
+| `POST /v1/responses` | 文本与 `input_image` 输入、指令、function tools、工具回传、流式事件与 usage；可在系统设置开启兼容模式与 `reasoning` 思考输出 |
+| `POST /v1/messages` | 文本与 `image` 输入、Tool Use / Tool Result、并行工具事件与 usage；可在系统设置开启兼容模式与 `thinking` 思考映射 |
 | `POST /v1/messages/count_tokens` | 暂不支持，固定返回 `501` |
 
-当前仅支持文本输入与标准函数工具调用，暂不支持图像等非文本多模态输入、内置工具、Anthropic beta 特性以及强制指定函数对象的 `tool_choice`（支持 `"auto"`、`"none"`、`"required"`）。
+`/v1/messages` 与 `/v1/responses` 默认采用严格模式，可在管理后台 **系统设置** 中按需开启协议兼容模式、思考内容透传及强制指定工具降级为 `"required"`。当前暂不支持音频、文件类非图片多模态输入及服务端内置工具。
 
 ## 从源码构建
 

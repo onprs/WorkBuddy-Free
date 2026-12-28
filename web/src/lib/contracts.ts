@@ -2,6 +2,7 @@ export interface Session { initialized: boolean; authenticated: boolean; auth_re
 export interface Items<T> { items: T[] | null }
 export interface Account {
   id: string; region: string; nickname?: string; uid?: string; enterprise?: boolean; note?: string
+  group?: string; tags?: string[]
   access_token: string; enabled: boolean; status: string; expires_at?: string; plan?: string
   quota_remaining?: number; quota_total?: number; quota_unit?: string; quota_reset_at?: string
   last_used_at?: string; last_refresh_at?: string; last_error?: string
@@ -18,7 +19,7 @@ export interface RequestLog {
 }
 export interface Hour { hour: string; requests: number }
 export interface Dashboard {
-  accounts_available: number; accounts_total: number; concurrency: number
+  accounts_available: number; accounts_total: number; quota_covered_accounts?: number; concurrency: number
   quota_remaining?: number; quota_unit?: string; requests: number; input_tokens?: number
   output_tokens?: number; total_tokens?: number; success_rate?: number; average_ttft_ms?: number
   trend: Hour[] | null; models: { model: string; requests: number; total_tokens?: number }[] | null
@@ -26,15 +27,22 @@ export interface Dashboard {
 }
 export interface Model {
   id: string; name?: string; account_count: number; regions: string[] | null; max_input_tokens?: number
-  max_output_tokens?: number; reasoning?: boolean; enabled: boolean; alias?: string
+  max_output_tokens?: number; supports_images?: boolean; reasoning?: boolean; supports_tool_call?: boolean
+  enabled: boolean; alias?: string
 }
 export interface Proxy { id: string; name: string; url: string }
-export interface APIKey { id: string; prefix: string; note?: string; enabled: boolean; created_at: string }
+export interface APIKey {
+  id: string; prefix: string; note?: string; allowed_regions?: string[]; allowed_groups?: string[]
+  enabled: boolean; created_at: string
+}
 export interface Settings {
-  strategy: 'round_robin' | 'least_connections'; global_concurrency: number; account_concurrency: number
+  strategy: 'round_robin' | 'least_connections' | 'expiry_first' | 'quota_weighted'
+  sticky_mode: 'failover' | 'strict'
+  global_concurrency: number; account_concurrency: number
   request_timeout_seconds: number; refresh_interval_seconds: number; log_retention_days: number; global_proxy_id: string
   auto_checkin_enabled: boolean; checkin_window_start: string; checkin_window_end: string; checkin_retry_end: string
   auto_welfare_enabled: boolean; auto_quota_sync_enabled: boolean
+  protocol_compat_mode: boolean; protocol_reasoning_passthrough: boolean; downgrade_forced_tool_choice: boolean
 }
 export interface ResultCount { succeeded: number; failed: number }
 export interface BatchResult extends ResultCount { items: { id: string; status: string; message?: string; error?: string }[] | null }

@@ -15,7 +15,7 @@ func migrate(db *sql.DB) error {
 	if err := tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	if version > 3 {
+	if version > 4 {
 		return errors.New("数据库版本高于程序支持的版本，禁止降级启动")
 	}
 	_, err = tx.Exec(`CREATE TABLE IF NOT EXISTS accounts (
@@ -35,6 +35,18 @@ CREATE INDEX IF NOT EXISTS api_keys_prefix_enabled ON api_keys(prefix,enabled);`
 	if version < 2 {
 		if _, err := tx.Exec(`ALTER TABLE accounts ADD COLUMN proxy_id TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
+		}
+	}
+	if version < 4 {
+		for _, stmt := range []string{
+			`ALTER TABLE accounts ADD COLUMN account_group TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE accounts ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE api_keys ADD COLUMN allowed_regions TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE api_keys ADD COLUMN allowed_groups TEXT NOT NULL DEFAULT '[]'`,
+		} {
+			if _, err := tx.Exec(stmt); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS gateway_settings(id INTEGER PRIMARY KEY CHECK(id=1),value BLOB NOT NULL);
@@ -57,7 +69,7 @@ CREATE TABLE IF NOT EXISTS account_checkins(
  message TEXT NOT NULL DEFAULT '',updated_at INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO account_checkins(account_id) SELECT id FROM accounts;
-PRAGMA user_version=3;`); err != nil {
+PRAGMA user_version=4;`); err != nil {
 		return err
 	}
 	if err := migrateAdminAuth(tx); err != nil {

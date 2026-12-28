@@ -61,10 +61,13 @@ func (e *UpstreamError) Error() string {
 }
 
 type Model struct {
-	ID              string `json:"id"`
-	Name            string `json:"name,omitempty"`
-	MaxInputTokens  int64  `json:"max_input_tokens,omitempty"`
-	MaxOutputTokens int64  `json:"max_output_tokens,omitempty"`
+	ID                string `json:"id"`
+	Name              string `json:"name,omitempty"`
+	MaxInputTokens    int64  `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens   int64  `json:"max_output_tokens,omitempty"`
+	SupportsImages    *bool  `json:"supports_images,omitempty"`
+	SupportsReasoning *bool  `json:"supports_reasoning,omitempty"`
+	SupportsToolCall  *bool  `json:"supports_tool_call,omitempty"`
 }
 
 type Client struct {
@@ -120,8 +123,12 @@ func (c *Client) TestProxy(ctx context.Context) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
+	target := "https://www.workbuddy.ai/"
+	if base, err := c.base("intl"); err == nil {
+		target = base + "/"
+	}
 	started := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.workbuddy.ai/", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -501,7 +508,7 @@ func (c *Client) Chat(ctx context.Context, account credential.Credential, raw []
 	if err != nil {
 		return nil, err
 	}
-	body, err := prepareChatRequestBody(raw, opts.DefaultMaxTokens)
+	body, err := prepareChatRequestBodyWithOptions(raw, opts.DefaultMaxTokens, opts.DowngradeForcedToolChoice)
 	if err != nil {
 		return nil, err
 	}
@@ -796,6 +803,10 @@ func endpointOrigin(endpoint string) string {
 }
 
 func normalizeToolChoice(raw json.RawMessage) (json.RawMessage, error) {
+	return normalizeToolChoiceWithOptions(raw, false)
+}
+
+func normalizeToolChoiceWithOptions(raw json.RawMessage, downgradeForced bool) (json.RawMessage, error) {
 	var choice string
 	if json.Unmarshal(raw, &choice) == nil {
 		return raw, nil
@@ -810,6 +821,9 @@ func normalizeToolChoice(raw json.RawMessage) (json.RawMessage, error) {
 	case "auto", "none", "required":
 		return json.Marshal(strings.ToLower(strings.TrimSpace(object.Type)))
 	case "function":
+		if downgradeForced {
+			return json.RawMessage(`"required"`), nil
+		}
 		return nil, &UnsupportedFeatureError{Feature: "forced function tool_choice"}
 	default:
 		return nil, &UnsupportedFeatureError{Feature: "tool_choice type " + object.Type}
@@ -879,13 +893,18 @@ func parseModels(raw []byte) ([]Model, error) {
 	} else {
 		data = raw
 	}
+	type rawModel struct {
+		ID                 string `json:"id"`
+		Name               string `json:"name"`
+		MaxInputTokens     int64  `json:"maxInputTokens"`
+		MaxOutputTokens    int64  `json:"maxOutputTokens"`
+		SupportsImages     *bool  `json:"supportsImages"`
+		DisabledMultimodal *bool  `json:"disabledMultimodal"`
+		SupportsReasoning  *bool  `json:"supportsReasoning"`
+		SupportsToolCall   *bool  `json:"supportsToolCall"`
+	}
 	var wrapper struct {
-		Models []struct {
-			ID              string `json:"id"`
-			Name            string `json:"name"`
-			MaxInputTokens  int64  `json:"maxInputTokens"`
-			MaxOutputTokens int64  `json:"maxOutputTokens"`
-		} `json:"models"`
+		Models []rawModel `json:"models"`
 		Agents []struct {
 			Name   string   `json:"name"`
 			Models []string `json:"models"`
@@ -898,12 +917,7 @@ func parseModels(raw []byte) ([]Model, error) {
 		} `json:"agent"`
 	}
 	if err := json.Unmarshal(data, &wrapper); err != nil || wrapper.Models == nil {
-		var direct []struct {
-			ID              string `json:"id"`
-			Name            string `json:"name"`
-			MaxInputTokens  int64  `json:"maxInputTokens"`
-			MaxOutputTokens int64  `json:"maxOutputTokens"`
-		}
+		var direct []rawModel
 		if err := json.Unmarshal(data, &direct); err != nil {
 			return nil, errors.New("model catalog has no models array")
 		}
@@ -939,7 +953,33 @@ func parseModels(raw []byte) ([]Model, error) {
 			continue
 		}
 		seen[id] = struct{}{}
-		models = append(models, Model{ID: id, Name: strings.TrimSpace(item.Name), MaxInputTokens: item.MaxInputTokens, MaxOutputTokens: item.MaxOutputTokens})
+		var supportsImages *bool
+		if item.DisabledMultimodal != nil && *item.DisabledMultimodal {
+			v := false
+			supportsImages = &v
+		} else if item.SupportsImages != nil {
+			v := *item.SupportsImages
+			supportsImages = &v
+		}
+		var supportsReasoning *bool
+		if item.SupportsReasoning != nil {
+			v := *item.SupportsReasoning
+			supportsReasoning = &v
+		}
+		var supportsToolCall *bool
+		if item.SupportsToolCall != nil {
+			v := *item.SupportsToolCall
+			supportsToolCall = &v
+		}
+		models = append(models, Model{
+			ID:                id,
+			Name:              strings.TrimSpace(item.Name),
+			MaxInputTokens:    item.MaxInputTokens,
+			MaxOutputTokens:   item.MaxOutputTokens,
+			SupportsImages:    supportsImages,
+			SupportsReasoning: supportsReasoning,
+			SupportsToolCall:  supportsToolCall,
+		})
 	}
 	if len(models) == 0 {
 		return nil, errors.New("model catalog contains no usable models")

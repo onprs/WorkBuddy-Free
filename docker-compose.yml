@@ -8,13 +8,17 @@ services:
       - "${WG_HOST_ADMIN_ADDR:-127.0.0.1:8080}:8080"
       - "${WG_HOST_API_ADDR:-127.0.0.1:8081}:8081"
     environment:
+      TZ: ${TZ:-Asia/Shanghai}
       WG_ADMIN_ADDR: 0.0.0.0:8080
       WG_API_ADDR: 0.0.0.0:8081
       WG_DATA_DIR: /data
+      WG_SHUTDOWN_TIMEOUT: ${WG_SHUTDOWN_TIMEOUT:-30s}
       WG_ADMIN_AUTH: ${WG_ADMIN_AUTH:-false}
       WG_ADMIN_KEY: ${WG_ADMIN_KEY:-}
       WG_API_KEY: ${WG_API_KEY:-}
       WG_ADMIN_COOKIE_SECURE: ${WG_ADMIN_COOKIE_SECURE:-false}
+      WG_ADMIN_PERSIST_SESSIONS: ${WG_ADMIN_PERSIST_SESSIONS:-true}
+      WG_TRUSTED_PROXIES: ${WG_TRUSTED_PROXIES:-}
       WG_INTL_DEVICE_TOKEN: ${WG_INTL_DEVICE_TOKEN:-}
       WG_INTL_DEVICE_TOKEN_FILE: ${WG_INTL_DEVICE_TOKEN_FILE:-}
     volumes:
@@ -23,6 +27,12 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    stop_grace_period: 35s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8080/health"]
       interval: 30s

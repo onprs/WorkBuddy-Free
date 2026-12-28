@@ -21,7 +21,16 @@ const metrics = computed(() => {
     { label: '可用账号', icon: 'users', color: 'mint', value: num(d?.accounts_available), hint: d ? `共 ${num(d.accounts_total)} 个已接入账号` : state },
     { label: '当前并发', icon: 'gauge', color: 'blue', value: num(d?.concurrency), hint: d ? '正在处理的模型请求' : state },
     { label: '请求总数', icon: 'pulse', color: 'purple', value: num(d?.requests), hint: d ? '网关记录的请求' : state },
-    { label: '剩余额度', icon: 'coins', color: 'amber', value: amount(d?.quota_remaining, d?.quota_unit), hint: d ? (d.quota_remaining == null ? '暂无上游额度数据' : '上游报告的可用额度') : state },
+    {
+      label: '剩余额度', icon: 'coins', color: 'amber', value: amount(d?.quota_remaining, d?.quota_unit),
+      hint: d
+        ? (d.quota_remaining == null
+          ? '暂无上游额度数据'
+          : (d.quota_covered_accounts != null && d.accounts_available > 0
+            ? `已同步 ${num(d.quota_covered_accounts)} / ${num(d.accounts_available)} 个可用账号`
+            : '上游报告的可用额度'))
+        : state,
+    },
   ]
 })
 const counters = computed(() => {

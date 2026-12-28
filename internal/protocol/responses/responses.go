@@ -6,16 +6,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"strings"
 	"sync"
 
 	"github.com/onprs/workbuddy-free/internal/protocol"
 )
 
-// Parse 将 Responses 请求转换为等价的 Chat Completions 请求。
-// 适配器只接受能够保持语义的文本消息和函数工具；不支持的 Responses
-// 能力必须显式报错，不能静默丢弃。
+// Options 控制 Responses 协议适配器的兼容与思考输出行为；零值为严格模式。
+type Options struct {
+	CompatMode                bool
+	IncludeReasoning          bool
+	DowngradeForcedToolChoice bool
+}
+
+// Parse 以严格模式将 Responses 请求转换为等价的 Chat Completions 请求。
 func Parse(body []byte) (chat []byte, stream bool, err error) {
+	return ParseWithOptions(body, Options{})
+}
+
+// ParseWithOptions 按指定选项将 Responses 请求转换为等价的 Chat Completions 请求。
+func ParseWithOptions(body []byte, opts Options) (chat []byte, stream bool, err error) {
 	var raw map[string]json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if err := dec.Decode(&raw); err != nil || raw == nil {
@@ -32,10 +43,20 @@ func Parse(body []byte) (chat []byte, stream bool, err error) {
 		"reasoning": true, "stream": true, "store": true,
 		"background": true, "previous_response_id": true,
 	}
+	compatAllowed := map[string]bool{
+		"temperature": true, "top_p": true, "metadata": true, "user": true,
+		"service_tier": true, "prompt_cache_key": true, "prompt_cache_retention": true,
+		"safety_identifier": true, "include": true, "truncation": true,
+		"max_tool_calls": true, "top_logprobs": true, "stream_options": true, "text": true,
+	}
 	for key := range raw {
-		if !allowed[key] {
-			return nil, false, parseErr("unsupported_feature")
+		if allowed[key] {
+			continue
 		}
+		if opts.CompatMode && compatAllowed[key] {
+			continue
+		}
+		return nil, false, parseErr("unsupported_feature")
 	}
 
 	model, ok := stringField(raw["model"])
@@ -48,8 +69,15 @@ func Parse(body []byte) (chat []byte, stream bool, err error) {
 			return nil, false, parseErr("invalid_request")
 		}
 	}
-	for _, key := range []string{"background", "previous_response_id"} {
-		if value, present := raw[key]; present && !isNull(value) {
+	if value, present := raw["previous_response_id"]; present && !isNull(value) {
+		return nil, false, parseErr("unsupported_feature")
+	}
+	if value, present := raw["background"]; present && !isNull(value) {
+		if !opts.CompatMode {
+			return nil, false, parseErr("unsupported_feature")
+		}
+		var background bool
+		if err := json.Unmarshal(value, &background); err != nil || background {
 			return nil, false, parseErr("unsupported_feature")
 		}
 	}
@@ -59,8 +87,15 @@ func Parse(body []byte) (chat []byte, stream bool, err error) {
 			return nil, false, parseErr("unsupported_feature")
 		}
 	}
+	if opts.CompatMode {
+		if value, present := raw["text"]; present && !isNull(value) {
+			if err := validateCompatTextConfig(value); err != nil {
+				return nil, false, err
+			}
+		}
+	}
 
-	messages, err := parseInput(raw["input"], raw["instructions"])
+	messages, err := parseInput(raw["input"], raw["instructions"], opts)
 	if err != nil {
 		return nil, false, err
 	}
@@ -73,6 +108,22 @@ func Parse(body []byte) (chat []byte, stream bool, err error) {
 		"messages": messages,
 		"stream":   stream,
 	}
+	if opts.CompatMode {
+		if value, present := raw["temperature"]; present && !isNull(value) {
+			var temperature float64
+			if err := json.Unmarshal(value, &temperature); err != nil {
+				return nil, false, parseErr("invalid_request")
+			}
+			request["temperature"] = temperature
+		}
+		if value, present := raw["top_p"]; present && !isNull(value) {
+			var topP float64
+			if err := json.Unmarshal(value, &topP); err != nil {
+				return nil, false, parseErr("invalid_request")
+			}
+			request["top_p"] = topP
+		}
+	}
 	if value, present := raw["tools"]; present && !isNull(value) {
 		tools, err := parseTools(value)
 		if err != nil {
@@ -83,7 +134,7 @@ func Parse(body []byte) (chat []byte, stream bool, err error) {
 		}
 	}
 	if value, present := raw["tool_choice"]; present && !isNull(value) {
-		choice, err := parseToolChoice(value)
+		choice, err := parseToolChoice(value, opts.DowngradeForcedToolChoice)
 		if err != nil {
 			return nil, false, err
 		}
@@ -104,17 +155,38 @@ func Parse(body []byte) (chat []byte, stream bool, err error) {
 		request["max_tokens"] = max
 	}
 	if value, present := raw["reasoning"]; present && !isNull(value) {
-		effort, err := parseReasoning(value)
+		effort, err := parseReasoning(value, opts.CompatMode)
 		if err != nil {
 			return nil, false, err
 		}
-		request["reasoning_effort"] = effort
+		if effort != "" {
+			request["reasoning_effort"] = effort
+		}
 	}
 	chat, err = json.Marshal(request)
 	if err != nil {
 		return nil, false, parseErr("invalid_request")
 	}
 	return chat, stream, nil
+}
+
+func validateCompatTextConfig(raw json.RawMessage) error {
+	var cfg map[string]json.RawMessage
+	if json.Unmarshal(raw, &cfg) != nil || cfg == nil {
+		return parseErr("invalid_request")
+	}
+	if formatRaw, present := cfg["format"]; present && !isNull(formatRaw) {
+		var format struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(formatRaw, &format) != nil {
+			return parseErr("invalid_request")
+		}
+		if format.Type != "" && format.Type != "text" {
+			return parseErr("unsupported_feature")
+		}
+	}
+	return nil
 }
 
 type parseError struct{ category string }
@@ -138,12 +210,12 @@ func stringField(raw json.RawMessage) (string, bool) {
 
 type chatMessage struct {
 	Role       string              `json:"role"`
-	Content    string              `json:"content"`
+	Content    any                 `json:"content"`
 	ToolCalls  []protocol.ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string              `json:"tool_call_id,omitempty"`
 }
 
-func parseInput(raw json.RawMessage, instructions json.RawMessage) ([]chatMessage, error) {
+func parseInput(raw json.RawMessage, instructions json.RawMessage, opts Options) ([]chatMessage, error) {
 	messages := make([]chatMessage, 0, 4)
 	if len(instructions) != 0 && !isNull(instructions) {
 		value, ok := stringField(instructions)
@@ -205,6 +277,11 @@ func parseInput(raw json.RawMessage, instructions json.RawMessage) ([]chatMessag
 				}
 			}
 			messages = append(messages, chatMessage{Role: "tool", ToolCallID: callID, Content: output})
+		case "reasoning":
+			if opts.CompatMode || opts.IncludeReasoning {
+				continue
+			}
+			return nil, parseErr("unsupported_feature")
 		default:
 			return nil, parseErr("unsupported_feature")
 		}
@@ -217,11 +294,94 @@ func parseInputMessage(item map[string]json.RawMessage) (chatMessage, error) {
 	if !ok || (role != "system" && role != "developer" && role != "user" && role != "assistant") {
 		return chatMessage{}, parseErr("invalid_request")
 	}
+	if role == "user" {
+		content, err := parseUserContent(item["content"])
+		if err != nil {
+			return chatMessage{}, err
+		}
+		return chatMessage{Role: role, Content: content}, nil
+	}
 	content, err := parseTextContent(item["content"])
 	if err != nil {
 		return chatMessage{}, err
 	}
 	return chatMessage{Role: role, Content: content}, nil
+}
+
+func parseUserContent(raw json.RawMessage) (any, error) {
+	if value, ok := stringField(raw); ok {
+		return value, nil
+	}
+	var blocks []json.RawMessage
+	if len(raw) == 0 || json.Unmarshal(raw, &blocks) != nil {
+		return nil, parseErr("invalid_request")
+	}
+	var text strings.Builder
+	var parts []map[string]any
+	hasImage := false
+	for _, blockRaw := range blocks {
+		var block map[string]json.RawMessage
+		if json.Unmarshal(blockRaw, &block) != nil || block == nil {
+			return nil, parseErr("invalid_request")
+		}
+		typ, _ := stringField(block["type"])
+		switch typ {
+		case "input_text", "output_text", "text":
+			t, ok := stringField(block["text"])
+			if !ok {
+				return nil, parseErr("invalid_request")
+			}
+			text.WriteString(t)
+		case "input_image":
+			imgURL, ok := stringField(block["image_url"])
+			if !ok || !isValidImageURL(imgURL) {
+				return nil, parseErr("unsupported_feature")
+			}
+			imgObj := map[string]any{"url": strings.TrimSpace(imgURL)}
+			if detail, ok := stringField(block["detail"]); ok && detail != "" {
+				if detail != "auto" && detail != "low" && detail != "high" {
+					return nil, parseErr("invalid_request")
+				}
+				imgObj["detail"] = detail
+			}
+			if text.Len() > 0 {
+				parts = append(parts, map[string]any{"type": "text", "text": text.String()})
+				text.Reset()
+			}
+			parts = append(parts, map[string]any{"type": "image_url", "image_url": imgObj})
+			hasImage = true
+		default:
+			return nil, parseErr("unsupported_feature")
+		}
+	}
+	if !hasImage {
+		return text.String(), nil
+	}
+	if text.Len() > 0 {
+		parts = append(parts, map[string]any{"type": "text", "text": text.String()})
+	}
+	return parts, nil
+}
+
+func isValidImageURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(raw), "data:") {
+		comma := strings.IndexByte(raw, ',')
+		if comma <= 5 || comma == len(raw)-1 {
+			return false
+		}
+		meta := strings.ToLower(raw[5:comma])
+		semi := strings.IndexByte(meta, ';')
+		return strings.HasPrefix(meta, "image/") && semi > len("image/") && strings.Contains(meta[semi:], ";base64")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return (parsed.Scheme == "https" || parsed.Scheme == "http") && parsed.Host != ""
 }
 
 func parseTextContent(raw json.RawMessage) (string, error) {
@@ -310,36 +470,81 @@ func parseTools(raw json.RawMessage) ([]any, error) {
 	return tools, nil
 }
 
-func parseToolChoice(raw json.RawMessage) (any, error) {
-	value, ok := stringField(raw)
-	if !ok || (value != "auto" && value != "none" && value != "required") {
+func parseToolChoice(raw json.RawMessage, downgradeForced bool) (any, error) {
+	if value, ok := stringField(raw); ok {
+		if value != "auto" && value != "none" && value != "required" {
+			return nil, parseErr("invalid_request")
+		}
+		return value, nil
+	}
+	if !downgradeForced {
 		return nil, parseErr("invalid_request")
 	}
-	return value, nil
+	var obj struct {
+		Type string `json:"type"`
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil, parseErr("invalid_request")
+	}
+	switch obj.Type {
+	case "auto", "none", "required":
+		return obj.Type, nil
+	case "function":
+		if strings.TrimSpace(obj.Name) == "" {
+			return nil, parseErr("invalid_request")
+		}
+		return "required", nil
+	default:
+		return nil, parseErr("unsupported_feature")
+	}
 }
 
-func parseReasoning(raw json.RawMessage) (string, error) {
+func parseReasoning(raw json.RawMessage, compatMode bool) (string, error) {
 	var value map[string]json.RawMessage
 	if json.Unmarshal(raw, &value) != nil || value == nil {
 		return "", parseErr("invalid_request")
 	}
-	if summary, present := value["summary"]; present && !isNull(summary) {
+	if summary, present := value["summary"]; present && !isNull(summary) && !compatMode {
 		return "", parseErr("unsupported_feature")
 	}
 	effort, ok := stringField(value["effort"])
 	if !ok {
+		if compatMode {
+			return "", nil
+		}
 		return "", parseErr("invalid_request")
 	}
 	switch effort {
 	case "low", "medium", "high", "max":
 		return effort, nil
+	case "none":
+		if compatMode {
+			return "", nil
+		}
+		return "", parseErr("invalid_request")
+	case "minimal":
+		if compatMode {
+			return "low", nil
+		}
+		return "", parseErr("invalid_request")
+	case "xhigh":
+		if compatMode {
+			return "max", nil
+		}
+		return "", parseErr("invalid_request")
 	default:
 		return "", parseErr("invalid_request")
 	}
 }
 
-// Complete 将 Chat Completion 结果转换成 Responses 的非流式响应。
+// Complete 以默认选项将 Chat Completion 结果转换成 Responses 的非流式响应。
 func Complete(completion protocol.Completion, id string) (any, error) {
+	return CompleteWithOptions(completion, id, Options{})
+}
+
+// CompleteWithOptions 按选项将 Chat Completion 结果转换成 Responses 的非流式响应。
+func CompleteWithOptions(completion protocol.Completion, id string, opts Options) (any, error) {
 	responseID := id
 	if responseID == "" {
 		responseID = completion.ID
@@ -358,13 +563,16 @@ func Complete(completion protocol.Completion, id string) (any, error) {
 	}
 	output := make([]any, 0, len(completion.Choices))
 	for index, choice := range completion.Choices {
+		if opts.IncludeReasoning && choice.Message.Reasoning != "" {
+			output = append(output, reasoningOutput(responseID, index, status, choice.Message.Reasoning))
+		}
 		messageID := messageID(responseID, index)
 		if len(choice.Message.ToolCalls) != 0 {
 			for callIndex, call := range choice.Message.ToolCalls {
 				output = append(output, functionOutput(responseID, call, callIndex))
 			}
 		}
-		if choice.Message.Content != "" || (len(choice.Message.ToolCalls) == 0 && choice.Message.Refusal == "") {
+		if choice.Message.Content != "" || choice.Message.Refusal != "" || len(choice.Message.ToolCalls) == 0 {
 			item := map[string]any{
 				"id": messageID, "type": "message", "status": status,
 				"role": "assistant", "content": []any{outputText(choice.Message.Content)},
@@ -386,6 +594,23 @@ func Complete(completion protocol.Completion, id string) (any, error) {
 		response["usage"] = usage
 	}
 	return response, nil
+}
+
+func reasoningID(responseID string, index int) string {
+	return fmt.Sprintf("rs_%s_%d", responseID, index)
+}
+
+func reasoningSummaryText(text string) map[string]any {
+	return map[string]any{"type": "summary_text", "text": text}
+}
+
+func reasoningOutput(responseID string, index int, status, text string) map[string]any {
+	return map[string]any{
+		"id":      reasoningID(responseID, index),
+		"type":    "reasoning",
+		"status":  status,
+		"summary": []any{reasoningSummaryText(text)},
+	}
 }
 
 func messageID(responseID string, index int) string {
@@ -441,22 +666,31 @@ func usageObject(raw json.RawMessage) map[string]any {
 }
 
 type responseStream struct {
-	mu        sync.Mutex
-	emit      protocol.Emit
+	mu               sync.Mutex
+	emit             protocol.Emit
+	includeReasoning bool
+	id               string
+	model            string
+	created          int64
+	seq              int64
+	started          bool
+	terminal         bool
+	failed           bool
+	finish           string
+	usage            json.RawMessage
+	output           []any
+	reasoning        *streamReasoning
+	text             *streamText
+	calls            map[int]*streamCall
+	callOrder        []*streamCall
+	order            int
+}
+
+type streamReasoning struct {
+	itemIndex int
 	id        string
-	model     string
-	created   int64
-	seq       int64
-	started   bool
-	terminal  bool
-	failed    bool
-	finish    string
-	usage     json.RawMessage
-	output    []any
-	text      *streamText
-	calls     map[int]*streamCall
-	callOrder []*streamCall
-	order     int
+	text      string
+	closed    bool
 }
 
 type streamText struct {
@@ -475,13 +709,18 @@ type streamCall struct {
 	closed    bool
 }
 
-// NewStream 创建 Responses SSE 适配器。created/in_progress 事件在第一次 Push
-// 或 Finish 时发出，以便构造器保持 protocol.Stream 的无错误接口。
+// NewStream 创建默认选项的 Responses SSE 适配器。
 func NewStream(id, model string, created int64, emit protocol.Emit) protocol.Stream {
+	return NewStreamWithOptions(id, model, created, emit, Options{})
+}
+
+// NewStreamWithOptions 按选项创建 Responses SSE 适配器。created/in_progress 事件在第一次 Push
+// 或 Finish 时发出，以便构造器保持 protocol.Stream 的无错误接口。
+func NewStreamWithOptions(id, model string, created int64, emit protocol.Emit, opts Options) protocol.Stream {
 	if id == "" {
 		id = "resp_unknown"
 	}
-	return &responseStream{id: id, model: model, created: created, emit: emit, calls: make(map[int]*streamCall)}
+	return &responseStream{id: id, model: model, created: created, emit: emit, includeReasoning: opts.IncludeReasoning, calls: make(map[int]*streamCall)}
 }
 
 func (s *responseStream) Push(chunk protocol.Chunk) error {
@@ -503,12 +742,23 @@ func (s *responseStream) Push(chunk protocol.Chunk) error {
 	if choice.FinishReason != "" {
 		s.finish = choice.FinishReason
 	}
+	if s.includeReasoning && choice.Delta.Reasoning != "" {
+		if err := s.pushReasoning(choice.Delta.Reasoning); err != nil {
+			return err
+		}
+	}
 	if text := choice.Delta.Content; text != "" {
+		if err := s.closeReasoning("completed"); err != nil {
+			return err
+		}
 		if err := s.pushText(text); err != nil {
 			return err
 		}
 	}
 	for callIndex, call := range choice.Delta.ToolCalls {
+		if err := s.closeReasoning("completed"); err != nil {
+			return err
+		}
 		index := callIndex
 		if call.Index != nil {
 			index = *call.Index
@@ -534,6 +784,9 @@ func (s *responseStream) Finish() error {
 		status, reason = "incomplete", "max_output_tokens"
 	} else if s.finish == "content_filter" {
 		status, reason = "incomplete", "content_filter"
+	}
+	if err := s.closeReasoning(status); err != nil {
+		return err
 	}
 	if s.text != nil && !s.text.closed {
 		if err := s.emitEvent("response.output_text.done", map[string]any{"item_id": s.text.id, "output_index": s.text.itemIndex, "content_index": 0, "text": s.text.text, "logprobs": []any{}}); err != nil {
@@ -631,6 +884,44 @@ func (s *responseStream) emitEvent(event string, payload map[string]any) error {
 		return errors.New("responses: nil emitter")
 	}
 	return s.emit(event, payload)
+}
+
+func (s *responseStream) pushReasoning(text string) error {
+	if s.reasoning == nil {
+		id := reasoningID(s.id, s.order)
+		s.order++
+		item := map[string]any{"id": id, "type": "reasoning", "status": "in_progress", "summary": []any{}}
+		s.reasoning = &streamReasoning{itemIndex: len(s.output), id: id}
+		s.output = append(s.output, item)
+		if err := s.emitEvent("response.output_item.added", map[string]any{"item": item, "output_index": s.reasoning.itemIndex}); err != nil {
+			return err
+		}
+		part := reasoningSummaryText("")
+		if err := s.emitEvent("response.reasoning_summary_part.added", map[string]any{"item_id": id, "output_index": s.reasoning.itemIndex, "summary_index": 0, "part": part}); err != nil {
+			return err
+		}
+	}
+	s.reasoning.text += text
+	item := s.output[s.reasoning.itemIndex].(map[string]any)
+	item["summary"] = []any{reasoningSummaryText(s.reasoning.text)}
+	return s.emitEvent("response.reasoning_summary_text.delta", map[string]any{"item_id": s.reasoning.id, "output_index": s.reasoning.itemIndex, "summary_index": 0, "delta": text})
+}
+
+func (s *responseStream) closeReasoning(status string) error {
+	if s.reasoning == nil || s.reasoning.closed {
+		return nil
+	}
+	if err := s.emitEvent("response.reasoning_summary_text.done", map[string]any{"item_id": s.reasoning.id, "output_index": s.reasoning.itemIndex, "summary_index": 0, "text": s.reasoning.text}); err != nil {
+		return err
+	}
+	s.reasoning.closed = true
+	part := reasoningSummaryText(s.reasoning.text)
+	if err := s.emitEvent("response.reasoning_summary_part.done", map[string]any{"item_id": s.reasoning.id, "output_index": s.reasoning.itemIndex, "summary_index": 0, "part": part}); err != nil {
+		return err
+	}
+	item := s.output[s.reasoning.itemIndex].(map[string]any)
+	item["status"] = status
+	return s.emitEvent("response.output_item.done", map[string]any{"item": item, "output_index": s.reasoning.itemIndex})
 }
 
 func (s *responseStream) pushText(text string) error {

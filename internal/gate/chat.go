@@ -2,18 +2,27 @@ package gate
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
 
 const maxSSEFrame = 4 << 20
 const maxCompletionBytes = 32 << 20
+
+var (
+	errUpstreamSSEError     = errors.New("upstream SSE error event")
+	errSSEFrameTooLarge     = errors.New("SSE event exceeded size limit")
+	errUpstreamStreamEOF    = errors.New("upstream SSE ended without terminal event")
+	errUpstreamSSEMalformed = errors.New("malformed upstream SSE event")
+)
 
 func aggregateSSE(reader io.Reader, requestedModel string, metrics ...*StreamMetrics) ([]byte, error) {
 	scanner := bufio.NewScanner(reader)
@@ -28,7 +37,7 @@ func aggregateSSE(reader io.Reader, requestedModel string, metrics ...*StreamMet
 	seenDone := false
 	processChunk := func(chunk map[string]json.RawMessage) error {
 		if isUpstreamError(chunk) {
-			return errors.New("upstream sent an error event")
+			return errUpstreamSSEError
 		}
 		_ = json.Unmarshal(chunk["id"], &responseID)
 		_ = json.Unmarshal(chunk["model"], &model)
@@ -104,7 +113,7 @@ func aggregateSSE(reader io.Reader, requestedModel string, metrics ...*StreamMet
 		}
 		chunks, err := decodeJSONObjects(data)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", errUpstreamSSEMalformed, err)
 		}
 		for _, chunk := range chunks {
 			if err := processChunk(chunk); err != nil {
@@ -133,6 +142,9 @@ func aggregateSSE(reader io.Reader, requestedModel string, metrics ...*StreamMet
 		}
 	}
 	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return nil, errSSEFrameTooLarge
+		}
 		return nil, err
 	}
 	if !seenDone && len(dataLines) > 0 {
@@ -141,7 +153,7 @@ func aggregateSSE(reader io.Reader, requestedModel string, metrics ...*StreamMet
 		}
 	}
 	if !seenDone || finish == "" {
-		return nil, errors.New("incomplete upstream stream")
+		return nil, errUpstreamStreamEOF
 	}
 	sortInts(order)
 	message := map[string]any{"role": "assistant", "content": content.String()}
@@ -200,14 +212,14 @@ func forwardSSE(w http.ResponseWriter, rctx context.Context, reader io.Reader, m
 		}
 		if len(frame) > maxSSEFrame {
 			writeSSEError(w, flusher)
-			return errors.New("SSE event exceeded size limit")
+			return errSSEFrameTooLarge
 		}
 		data := strings.Join(dataLines, "\n")
 		if data != "" && data != "[DONE]" {
 			objects, err := decodeJSONObjects(data)
 			if err != nil {
 				writeSSEError(w, flusher)
-				return err
+				return fmt.Errorf("%w: %v", errUpstreamSSEMalformed, err)
 			}
 			out := make([][]byte, 0, len(objects))
 			changed := len(objects) > 1
@@ -220,7 +232,7 @@ func forwardSSE(w http.ResponseWriter, rctx context.Context, reader io.Reader, m
 				}
 				if isUpstreamError(object) {
 					writeSSEError(w, flusher)
-					return errors.New("upstream SSE error event")
+					return errUpstreamSSEError
 				}
 				var choices []struct {
 					Finish *string `json:"finish_reason"`
@@ -275,7 +287,7 @@ func forwardSSE(w http.ResponseWriter, rctx context.Context, reader io.Reader, m
 		line := scanner.Text()
 		if len(frame)+len(line)+1 > maxSSEFrame {
 			writeSSEError(w, flusher)
-			return errors.New("SSE event exceeded size limit")
+			return errSSEFrameTooLarge
 		}
 		if line == "" {
 			if err := emit(); err != nil {
@@ -296,6 +308,9 @@ func forwardSSE(w http.ResponseWriter, rctx context.Context, reader io.Reader, m
 		if rctx.Err() == nil {
 			writeSSEError(w, flusher)
 		}
+		if errors.Is(err, bufio.ErrTooLong) {
+			return errSSEFrameTooLarge
+		}
 		return err
 	}
 	if len(frame) > 0 {
@@ -305,7 +320,7 @@ func forwardSSE(w http.ResponseWriter, rctx context.Context, reader io.Reader, m
 	}
 	if !terminal && !finished && rctx.Err() == nil {
 		writeSSEError(w, flusher)
-		return errors.New("upstream SSE ended without terminal event")
+		return errUpstreamStreamEOF
 	}
 	if finished && !terminal && rctx.Err() == nil {
 		_, err := io.WriteString(w, "data: [DONE]\n\n")
@@ -456,20 +471,100 @@ func IsUnsupportedMedia(body []byte) bool {
 		return true
 	}
 	for _, message := range request.Messages {
-		if len(message.Content) == 0 || message.Content[0] == '"' || string(message.Content) == "null" {
+		trimmed := bytes.TrimSpace(message.Content)
+		if len(trimmed) == 0 || trimmed[0] == '"' || bytes.Equal(trimmed, []byte("null")) {
 			continue
 		}
 		var parts []struct {
-			Type string `json:"type"`
+			Type     string          `json:"type"`
+			ImageURL json.RawMessage `json:"image_url"`
 		}
-		if json.Unmarshal(message.Content, &parts) != nil {
+		if json.Unmarshal(trimmed, &parts) != nil {
 			return true
 		}
 		for _, part := range parts {
-			if part.Type != "text" {
+			switch part.Type {
+			case "text":
+			case "image_url":
+				if !validImageURLPart(part.ImageURL) {
+					return true
+				}
+			default:
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// HasImageInput 检测请求消息中是否包含 image_url 内容块。
+func HasImageInput(body []byte) bool {
+	var request struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(body, &request) != nil {
+		return false
+	}
+	for _, message := range request.Messages {
+		trimmed := bytes.TrimSpace(message.Content)
+		if len(trimmed) == 0 || trimmed[0] != '[' {
+			continue
+		}
+		var parts []struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(trimmed, &parts) != nil {
+			continue
+		}
+		for _, part := range parts {
+			if part.Type == "image_url" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validImageURLPart(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var direct string
+	if json.Unmarshal(raw, &direct) == nil {
+		return validImageURLString(direct)
+	}
+	var obj struct {
+		URL    string `json:"url"`
+		Detail string `json:"detail"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return false
+	}
+	if obj.Detail != "" && obj.Detail != "auto" && obj.Detail != "low" && obj.Detail != "high" {
+		return false
+	}
+	return validImageURLString(obj.URL)
+}
+
+func validImageURLString(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(raw), "data:") {
+		comma := strings.IndexByte(raw, ',')
+		if comma <= 5 || comma == len(raw)-1 {
+			return false
+		}
+		meta := strings.ToLower(raw[5:comma])
+		semi := strings.IndexByte(meta, ';')
+		return strings.HasPrefix(meta, "image/") && semi > len("image/") && strings.Contains(meta[semi:], ";base64")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return (parsed.Scheme == "https" || parsed.Scheme == "http") && parsed.Host != ""
 }

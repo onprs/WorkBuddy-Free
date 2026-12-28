@@ -29,9 +29,9 @@ function close() { dialog.value = undefined; editing.value = undefined; fieldErr
 async function save() {
   if (busy.value || !name.value.trim() || !url.value.trim()) { fieldError.value = '名称和代理 URL 均为必填。'; return }
   let parsed: URL
-  try { parsed = new URL(url.value.trim()); if (!['http:', 'https:', 'socks5:'].includes(parsed.protocol)) throw new Error() }
-  catch { fieldError.value = '请输入有效的 HTTP、HTTPS 或 SOCKS5 代理 URL。'; return }
-  if (parsed.protocol === 'socks5:' && window.location.protocol === 'https:' && !window.isSecureContext) { fieldError.value = '浏览器当前不允许安全页面访问。'; return }
+  try { parsed = new URL(url.value.trim()); if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(parsed.protocol)) throw new Error() }
+  catch { fieldError.value = '请输入有效的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理 URL。'; return }
+  if ((parsed.protocol === 'socks5:' || parsed.protocol === 'socks5h:') && window.location.protocol === 'https:' && !window.isSecureContext) { fieldError.value = '浏览器当前不允许安全页面访问。'; return }
   busy.value = true; fieldError.value = ''; actionError.value = ''
   try {
     if (dialog.value === 'add') await api(`${admin}/proxies`, { method: 'POST', body: { name: name.value.trim(), url: url.value.trim() } })
@@ -71,6 +71,6 @@ onMounted(reload)
     <EmptyState v-else title="尚未配置代理" description="你可以按需配置出站代理，也可以为单个账号选择强制直连。" icon="globe" />
     <footer class="table-foot">共 {{ rows.length }} 个代理</footer>
   </section>
-  <ModalPanel v-if="dialog === 'add' || dialog === 'edit'" :title="dialog === 'add' ? '添加代理' : '编辑代理'" :busy="busy" @close="close"><form class="form-stack" @submit.prevent="save"><p class="muted">输入的代理 URL 仅用于此配置，不会在列表中显示原值。</p><label class="field">名称<NInput v-model:value="name" placeholder="例如：东京出口" :disabled="busy" /></label><label class="field">代理 URL<NInput v-model:value="url" type="password" show-password-on="click" placeholder="http(s)://… 或 socks5://…" :input-props="{ autocomplete: 'off' }" :disabled="busy" /></label><NAlert v-if="fieldError" type="error">{{ fieldError }}</NAlert><div class="modal-actions"><NButton :disabled="busy" @click="close">取消</NButton><NButton type="primary" attr-type="submit" :loading="busy">保存代理</NButton></div></form></ModalPanel>
+  <ModalPanel v-if="dialog === 'add' || dialog === 'edit'" :title="dialog === 'add' ? '添加代理' : '编辑代理'" :busy="busy" @close="close"><form class="form-stack" @submit.prevent="save"><p class="muted">输入的代理 URL 仅用于此配置，不会在列表中显示原值。</p><label class="field">名称<NInput v-model:value="name" placeholder="例如：东京出口" :disabled="busy" /></label><label class="field">代理 URL<NInput v-model:value="url" type="password" show-password-on="click" placeholder="http(s)://… 或 socks5(h)://…" :input-props="{ autocomplete: 'off' }" :disabled="busy" /></label><NAlert v-if="fieldError" type="error">{{ fieldError }}</NAlert><div class="modal-actions"><NButton :disabled="busy" @click="close">取消</NButton><NButton type="primary" attr-type="submit" :loading="busy">保存代理</NButton></div></form></ModalPanel>
   <ModalPanel v-if="dialog === 'delete' && editing" title="删除代理" :busy="busy" @close="close"><div class="form-stack"><NAlert type="warning">删除代理「{{ editing.name }}」后，关联账号的后续路由将按服务端设置处理。</NAlert><NAlert v-if="fieldError" type="error">{{ fieldError }}</NAlert><div class="modal-actions"><NButton :disabled="busy" @click="close">取消</NButton><NButton type="error" :loading="busy" @click="remove">确认删除</NButton></div></div></ModalPanel>
 </template>

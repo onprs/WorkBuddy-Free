@@ -37,25 +37,69 @@ func (p Proxy) Public() Proxy {
 	return p
 }
 
-func (s *Store) ListProxies(ctx context.Context) ([]Proxy, error) {
+func (s *Store) loadProxySnapshot(ctx context.Context) (*proxySnapshot, error) {
+	if snap := s.proxyCache.Load(); snap != nil {
+		return snap, nil
+	}
+	s.proxyLoadMu.Lock()
+	defer s.proxyLoadMu.Unlock()
+	if snap := s.proxyCache.Load(); snap != nil {
+		return snap, nil
+	}
+	s.cacheMu.Lock()
+	gen := s.proxyGen
+	s.cacheMu.Unlock()
+
 	rows, err := s.db.QueryContext(ctx, `SELECT id,name,sealed_url FROM outbound_proxies ORDER BY name,id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := make([]Proxy, 0)
+	list := make([]Proxy, 0)
+	byID := make(map[string]Proxy)
 	for rows.Next() {
 		p, err := s.scanProxy(rows)
 		if err != nil {
 			return nil, err
 		}
-		items = append(items, p.Public())
+		list = append(list, p)
+		byID[p.ID] = p
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	snap := &proxySnapshot{list: list, byID: byID}
+	s.proxyLoads.Add(1)
+	s.cacheMu.Lock()
+	if s.proxyGen == gen {
+		s.proxyCache.Store(snap)
+	}
+	s.cacheMu.Unlock()
+	return snap, nil
+}
+
+func (s *Store) ListProxies(ctx context.Context) ([]Proxy, error) {
+	snap, err := s.loadProxySnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]Proxy, len(snap.list))
+	for i, p := range snap.list {
+		items[i] = p.Public()
+	}
+	return items, nil
 }
 
 func (s *Store) GetProxy(ctx context.Context, id string) (Proxy, error) {
-	return s.scanProxy(s.db.QueryRowContext(ctx, `SELECT id,name,sealed_url FROM outbound_proxies WHERE id=?`, id))
+	snap, err := s.loadProxySnapshot(ctx)
+	if err != nil {
+		return Proxy{}, err
+	}
+	p, ok := snap.byID[id]
+	if !ok {
+		return Proxy{}, sql.ErrNoRows
+	}
+	return p, nil
 }
 
 func (s *Store) scanProxy(row interface{ Scan(...any) error }) (Proxy, error) {
@@ -117,6 +161,7 @@ func (s *Store) SaveProxy(ctx context.Context, id string, name, address *string)
 	if err := tx.Commit(); err != nil {
 		return Proxy{}, err
 	}
+	s.invalidateProxies()
 	return item.Public(), nil
 }
 
@@ -148,7 +193,11 @@ func (s *Store) DeleteProxy(ctx context.Context, id string) error {
 	if count64 == 0 {
 		return sql.ErrNoRows
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateProxies()
+	return nil
 }
 
 func requireProxy(ctx context.Context, tx *sql.Tx, id string) error {

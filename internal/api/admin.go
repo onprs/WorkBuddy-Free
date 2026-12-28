@@ -1,11 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -39,6 +39,8 @@ func (s *Server) adminRoute(w http.ResponseWriter, r *http.Request) {
 		s.logsRoute(w, r)
 	case "dashboard":
 		s.dashboardRoute(w, r)
+	case "metrics":
+		s.metricsRoute(w, r)
 	default:
 		writeJSONError(w, http.StatusNotFound, "not_found", "未找到管理接口")
 	}
@@ -111,12 +113,7 @@ func (s *Server) accountsRoute(w http.ResponseWriter, r *http.Request, p []strin
 		return
 	}
 	if len(p) == 1 && r.Method == http.MethodGet {
-		accounts, err := s.Store.ListAccounts()
-		if err != nil {
-			apiError(w, err)
-			return
-		}
-		states, err := s.Store.AccountStates(ctx)
+		accounts, states, err := s.Store.AccountSnapshot(ctx)
 		if err != nil {
 			apiError(w, err)
 			return
@@ -141,6 +138,12 @@ func (s *Server) accountsRoute(w http.ResponseWriter, r *http.Request, p []strin
 				"enterprise": strings.TrimSpace(a.EnterpriseID) != "", "note": a.Note,
 				"access_token": a.Public().AccessToken, "enabled": a.Enabled, "proxy_id": a.ProxyID,
 				"requests": int64(0), "concurrency": concurrency[a.ID],
+			}
+			if a.Group != "" {
+				m["group"] = a.Group
+			}
+			if len(a.Tags) > 0 {
+				m["tags"] = a.Tags
 			}
 			if a.ExpiresAt > 0 {
 				m["expires_at"] = time.Unix(a.ExpiresAt, 0).UTC()
@@ -206,6 +209,12 @@ func (s *Server) accountsRoute(w http.ResponseWriter, r *http.Request, p []strin
 	if len(p) == 2 && p[1] == "import" && r.Method == http.MethodPost {
 		raw, e := readLimited(w, r, maxImportBody)
 		if e != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(e, &maxErr) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "导入内容超过 16 MiB 限制")
+			} else {
+				writeJSONError(w, http.StatusBadRequest, "invalid_request", "无法读取导入内容")
+			}
 			return
 		}
 		var env struct {
@@ -254,6 +263,9 @@ func (s *Server) accountsRoute(w http.ResponseWriter, r *http.Request, p []strin
 						status = "failed"
 						it["error"] = "账号保存失败"
 					} else {
+						if s.Gateway != nil {
+							s.Gateway.InvalidateCatalog(a.ID)
+						}
 						status = "imported"
 						ok++
 					}
@@ -345,6 +357,9 @@ func (s *Server) accountsRoute(w http.ResponseWriter, r *http.Request, p []strin
 			} else {
 				if b.Action == "enable" || b.Action == "disable" || b.Action == "delete" {
 					s.Gateway.InvalidateCatalog(id)
+				}
+				if b.Action == "delete" {
+					s.Gateway.UnbindAccount(id)
 				}
 				ok++
 			}
@@ -498,12 +513,17 @@ func (s *Server) keysRoute(w http.ResponseWriter, r *http.Request, p []string) {
 	}
 	if len(p) == 1 && r.Method == http.MethodPost {
 		var b struct {
-			Note string `json:"note"`
+			Note           string   `json:"note"`
+			AllowedRegions []string `json:"allowed_regions"`
+			AllowedGroups  []string `json:"allowed_groups"`
 		}
 		if e := decodeJSON(w, r, &b, 4096); e != nil {
 			return
 		}
-		k, secret, e := s.Store.CreateAPIKey(b.Note)
+		k, secret, e := s.Store.CreateAPIKeyWithScope(b.Note, store.APIKeyScope{
+			AllowedRegions: b.AllowedRegions,
+			AllowedGroups:  b.AllowedGroups,
+		})
 		if e != nil {
 			apiError(w, e)
 			return
@@ -523,24 +543,13 @@ func (s *Server) keysRoute(w http.ResponseWriter, r *http.Request, p []string) {
 		return
 	}
 	if len(p) == 2 && r.Method == http.MethodPatch {
-		var b struct {
-			Enabled *bool   `json:"enabled"`
-			Note    *string `json:"note"`
-		}
+		var b store.APIKeyPatch
 		if e := decodeJSON(w, r, &b, 4096); e != nil {
 			return
 		}
-		if b.Enabled != nil {
-			if e := s.Store.SetAPIKeyEnabled(p[1], *b.Enabled); e != nil {
-				apiError(w, e)
-				return
-			}
-		}
-		if b.Note != nil {
-			if e := s.Store.ChangeAPIKeyNote(r.Context(), p[1], *b.Note); e != nil {
-				apiError(w, e)
-				return
-			}
+		if e := s.Store.PatchAPIKey(r.Context(), p[1], b); e != nil {
+			apiError(w, e)
+			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
 		return
@@ -673,8 +682,14 @@ func (s *Server) settingsRoute(w http.ResponseWriter, r *http.Request) {
 	for k, x := range patch {
 		one := map[string]json.RawMessage{k: x}
 		b, err := json.Marshal(one)
-		if err != nil || json.Unmarshal(b, &probe) != nil {
+		if err != nil {
 			writeJSONError(w, 400, "invalid_settings", "设置字段格式无效")
+			return
+		}
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&probe) != nil {
+			writeJSONError(w, 400, "invalid_settings", "设置字段格式无效或包含未知字段")
 			return
 		}
 	}
@@ -785,6 +800,10 @@ func (s *Server) proxiesRoute(w http.ResponseWriter, r *http.Request, p []string
 }
 
 func (s *Server) logsRoute(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "不支持此请求方法")
+		return
+	}
 	f := logFilter(r)
 	items, total, e := s.Store.QueryRequestLogs(r.Context(), f)
 	if e != nil {
@@ -818,10 +837,31 @@ func logFilter(r *http.Request) store.LogFilter {
 	}
 	return f
 }
+func (s *Server) metricsRoute(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "不支持此请求方法")
+		return
+	}
+	summary, err := s.runtimeMetrics(r.Context())
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	if s.Gateway != nil {
+		_, perAccount := s.Gateway.Concurrency()
+		summary["account_concurrency"] = perAccount
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
 func (s *Server) dashboardRoute(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "不支持此请求方法")
+		return
+	}
 	f := logFilter(r)
-	now := time.Now().UTC()
-	f.From = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	now := time.Now()
+	f.From = gate.StartOfCheckinDay(now)
 	u, e := s.Store.UsageSummary(r.Context(), f)
 	if e != nil {
 		apiError(w, e)
@@ -832,12 +872,7 @@ func (s *Server) dashboardRoute(w http.ResponseWriter, r *http.Request) {
 		apiError(w, e)
 		return
 	}
-	accounts, e := s.Store.ListAccounts()
-	if e != nil {
-		apiError(w, e)
-		return
-	}
-	states, e := s.Store.AccountStates(r.Context())
+	accounts, states, e := s.Store.AccountSnapshot(r.Context())
 	if e != nil {
 		apiError(w, e)
 		return
@@ -845,8 +880,9 @@ func (s *Server) dashboardRoute(w http.ResponseWriter, r *http.Request) {
 	con, total := s.Gateway.Concurrency()
 	remaining := 0.0
 	unit := ""
-	all := true
+	unitConflict := false
 	available := 0
+	covered := 0
 	for _, a := range accounts {
 		if !a.Enabled || gate.EffectiveStatus(a, states[a.ID], now) != "Active" {
 			continue
@@ -854,44 +890,30 @@ func (s *Server) dashboardRoute(w http.ResponseWriter, r *http.Request) {
 		available++
 		st := states[a.ID]
 		if st.QuotaRemaining == nil || st.QuotaUnit == "" {
-			all = false
 			continue
 		}
 		if unit == "" {
 			unit = st.QuotaUnit
 		} else if unit != st.QuotaUnit {
-			all = false
+			unitConflict = true
 		}
+		covered++
 		remaining += *st.QuotaRemaining
 	}
 	var quota any
-	if all && unit != "" {
+	if covered > 0 && unit != "" && !unitConflict {
 		quota = remaining
 	}
-	failed := make([]store.RequestLog, 0, 5)
-	for offset := 0; len(failed) < 5; offset += 100 {
-		errs, _, qerr := s.Store.QueryRequestLogs(r.Context(), store.LogFilter{From: f.From, Limit: 100, Offset: offset})
-		if qerr != nil {
-			apiError(w, qerr)
-			return
-		}
-		for _, x := range errs {
-			if x.Status >= 400 || x.Result != "success" {
-				failed = append(failed, x)
-				if len(failed) == 5 {
-					break
-				}
-			}
-		}
-		if len(errs) < 100 {
-			break
-		}
+	failed, qerr := s.Store.QueryRecentFailedRequestLogs(r.Context(), f.From, 5)
+	if qerr != nil {
+		apiError(w, qerr)
+		return
 	}
 	metadata := make([]credential.Metadata, 0, len(accounts))
 	for _, account := range accounts {
 		metadata = append(metadata, account.Public())
 	}
-	out := map[string]any{"accounts_available": available, "accounts_total": len(accounts), "concurrency": con, "requests": u.Requests, "trend": b.Trend, "models": b.Models, "errors": failed, "accounts": metadata, "states": states, "account_concurrency": total}
+	out := map[string]any{"accounts_available": available, "accounts_total": len(accounts), "quota_covered_accounts": covered, "concurrency": con, "requests": u.Requests, "trend": b.Trend, "models": b.Models, "errors": failed, "accounts": metadata, "states": states, "account_concurrency": total}
 	if u.InputTokens != nil {
 		out["input_tokens"] = u.InputTokens
 	}
@@ -903,6 +925,9 @@ func (s *Server) dashboardRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	if u.SuccessRate != nil {
 		out["success_rate"] = u.SuccessRate
+	}
+	if u.AverageTTFTMS != nil {
+		out["average_ttft_ms"] = u.AverageTTFTMS
 	}
 	if quota != nil {
 		out["quota_remaining"] = quota
@@ -927,6 +952,14 @@ func apiError(w http.ResponseWriter, err error) {
 		status = 404
 		code = "not_found"
 		msg = "未找到对应记录"
+	} else if errors.Is(err, store.ErrProxyInUse) {
+		status = 409
+		code = "proxy_in_use"
+		msg = err.Error()
+	} else if errors.Is(err, store.ErrProxyMissing) {
+		status = 400
+		code = "proxy_missing"
+		msg = err.Error()
 	} else if errors.Is(err, context.Canceled) {
 		status = 499
 		code = "canceled"
@@ -937,15 +970,4 @@ func apiError(w http.ResponseWriter, err error) {
 		msg = "管理请求无效"
 	}
 	writeJSONError(w, status, code, msg)
-}
-
-type adminResponseRecorder struct{ *httptest.ResponseRecorder }
-
-func consumeResponse(resp *http.Response) error {
-	if resp == nil {
-		return errors.New("empty response")
-	}
-	_, e := io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-	return e
 }

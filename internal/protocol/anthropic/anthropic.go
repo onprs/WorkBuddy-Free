@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"strings"
 
 	"github.com/onprs/workbuddy-free/internal/protocol"
@@ -12,8 +13,77 @@ import (
 
 const parseError = "invalid Anthropic request"
 
-// Parse 转换 Anthropic Messages 请求为上游 Chat Completions 请求。
+// Options 控制 Anthropic Messages 协议适配器的兼容与思考内容映射行为；零值为严格模式。
+type Options struct {
+	CompatMode                bool
+	IncludeReasoning          bool
+	DowngradeForcedToolChoice bool
+}
+
+// UnsupportedBetaHeader 判断兼容模式下 anthropic-beta 请求头是否包含会破坏语义的不支持特性。
+func UnsupportedBetaHeader(values []string) bool {
+	for _, header := range values {
+		for _, part := range strings.Split(header, ",") {
+			token := strings.ToLower(strings.TrimSpace(part))
+			if token == "" {
+				continue
+			}
+			for _, prefix := range []string{"computer-use", "code-execution", "mcp-client", "files-api", "pdfs", "pdf-"} {
+				if strings.HasPrefix(token, prefix) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Parse 以严格模式转换 Anthropic Messages 请求为上游 Chat Completions 请求。
 func Parse(body []byte) ([]byte, bool, error) {
+	return ParseWithOptions(body, Options{})
+}
+
+// ParseWithOptions 按指定选项转换 Anthropic Messages 请求为上游 Chat Completions 请求。
+func ParseWithOptions(body []byte, opts Options) ([]byte, bool, error) {
+	var raw map[string]json.RawMessage
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decodeErr := decoder.Decode(&raw)
+	var trailing any
+	if decodeErr != nil || raw == nil || decoder.Decode(&trailing) != io.EOF {
+		return nil, false, errors.New(parseError)
+	}
+	allowed := map[string]bool{
+		"model": true, "messages": true, "system": true, "max_tokens": true,
+		"stream": true, "temperature": true, "top_p": true, "stop_sequences": true,
+		"tools": true, "tool_choice": true,
+	}
+	compatIgnored := map[string]bool{
+		"metadata": true, "service_tier": true, "top_k": true, "thinking": true,
+		"user": true, "prompt_cache_key": true, "output_config": true,
+		"context_management": true, "cache_control": true,
+	}
+	for key := range raw {
+		if allowed[key] {
+			continue
+		}
+		if opts.CompatMode && compatIgnored[key] {
+			continue
+		}
+		return nil, false, errors.New(parseError)
+	}
+	if !opts.CompatMode && rejectMarkers(body) {
+		return nil, false, errors.New(parseError)
+	}
+	if opts.CompatMode {
+		if rawThinking, exists := raw["thinking"]; exists && !isJSONNull(rawThinking) {
+			var thinking struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(rawThinking, &thinking) != nil || (thinking.Type != "enabled" && thinking.Type != "disabled" && thinking.Type != "adaptive") {
+				return nil, false, errors.New(parseError)
+			}
+		}
+	}
 	var req struct {
 		Model         string            `json:"model"`
 		Messages      []json.RawMessage `json:"messages"`
@@ -26,27 +96,24 @@ func Parse(body []byte) ([]byte, bool, error) {
 		Tools         []json.RawMessage `json:"tools"`
 		ToolChoice    json.RawMessage   `json:"tool_choice"`
 	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	decodeErr := decoder.Decode(&req)
-	var trailing any
-	if decodeErr != nil || decoder.Decode(&trailing) != io.EOF || rejectMarkers(body) || req.Model == "" || req.MaxTokens <= 0 || len(req.Messages) == 0 {
+	if json.Unmarshal(body, &req) != nil || req.Model == "" || req.MaxTokens <= 0 || len(req.Messages) == 0 {
 		return nil, false, errors.New(parseError)
 	}
 	messages := make([]map[string]any, 0, len(req.Messages)+2)
-	if len(req.System) > 0 && !bytes.Equal(bytes.TrimSpace(req.System), []byte("null")) {
+	if len(req.System) > 0 && !isJSONNull(req.System) {
 		text, err := plainText(req.System)
 		if err != nil {
 			return nil, false, errors.New(parseError)
 		}
 		messages = append(messages, map[string]any{"role": "system", "content": text})
 	}
-	for _, raw := range req.Messages {
+	allowThinkingHistory := opts.CompatMode || opts.IncludeReasoning
+	for _, rawMsg := range req.Messages {
 		var msg struct {
 			Role    string          `json:"role"`
 			Content json.RawMessage `json:"content"`
 		}
-		if json.Unmarshal(raw, &msg) != nil || (msg.Role != "user" && msg.Role != "assistant") {
+		if json.Unmarshal(rawMsg, &msg) != nil || (msg.Role != "user" && msg.Role != "assistant") {
 			return nil, false, errors.New(parseError)
 		}
 		if len(msg.Content) == 0 {
@@ -73,7 +140,16 @@ func Parse(body []byte) ([]byte, bool, error) {
 					Input     json.RawMessage `json:"input"`
 					Signature json.RawMessage `json:"signature"`
 				}
-				if json.Unmarshal(block, &b) != nil || len(b.Signature) > 0 {
+				if json.Unmarshal(block, &b) != nil {
+					return nil, false, errors.New(parseError)
+				}
+				if b.Type == "thinking" || b.Type == "redacted_thinking" {
+					if allowThinkingHistory {
+						continue
+					}
+					return nil, false, errors.New(parseError)
+				}
+				if len(b.Signature) > 0 {
 					return nil, false, errors.New(parseError)
 				}
 				switch b.Type {
@@ -103,12 +179,29 @@ func Parse(body []byte) ([]byte, bool, error) {
 			messages = append(messages, out)
 		} else {
 			var text strings.Builder
+			var parts []map[string]any
+			sawText := false
+			sawToolResult := false
+			flushUser := func() {
+				if len(parts) > 0 {
+					if text.Len() > 0 {
+						parts = append(parts, map[string]any{"type": "text", "text": text.String()})
+						text.Reset()
+					}
+					messages = append(messages, map[string]any{"role": "user", "content": parts})
+					parts = nil
+				} else if text.Len() > 0 {
+					messages = append(messages, map[string]any{"role": "user", "content": text.String()})
+					text.Reset()
+				}
+			}
 			for _, block := range blocks {
 				var b struct {
 					Type      string          `json:"type"`
 					Text      string          `json:"text"`
 					ToolUseID string          `json:"tool_use_id"`
 					Content   json.RawMessage `json:"content"`
+					Source    json.RawMessage `json:"source"`
 					Signature json.RawMessage `json:"signature"`
 				}
 				if json.Unmarshal(block, &b) != nil || len(b.Signature) > 0 {
@@ -116,26 +209,47 @@ func Parse(body []byte) ([]byte, bool, error) {
 				}
 				switch b.Type {
 				case "text":
+					sawText = true
 					text.WriteString(b.Text)
-				case "tool_result":
-					if b.ToolUseID == "" || len(b.Content) == 0 {
-						return nil, false, errors.New(parseError)
-					}
-					result, err := plainText(b.Content)
+				case "image":
+					imgURL, err := parseImageSource(b.Source)
 					if err != nil {
 						return nil, false, errors.New(parseError)
 					}
 					if text.Len() > 0 {
-						messages = append(messages, map[string]any{"role": "user", "content": text.String()})
+						parts = append(parts, map[string]any{"type": "text", "text": text.String()})
 						text.Reset()
 					}
+					parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": imgURL}})
+				case "tool_result":
+					if b.ToolUseID == "" {
+						return nil, false, errors.New(parseError)
+					}
+					var result string
+					if len(b.Content) == 0 || isJSONNull(b.Content) {
+						if !opts.CompatMode {
+							return nil, false, errors.New(parseError)
+						}
+					} else {
+						var err error
+						result, err = plainText(b.Content)
+						if err != nil {
+							return nil, false, errors.New(parseError)
+						}
+					}
+					sawToolResult = true
+					flushUser()
 					messages = append(messages, map[string]any{"role": "tool", "tool_call_id": b.ToolUseID, "content": result})
 				default:
 					return nil, false, errors.New(parseError)
 				}
 			}
-			if text.Len() > 0 || len(blocks) == 1 {
-				messages = append(messages, map[string]any{"role": "user", "content": text.String()})
+			if len(parts) > 0 || text.Len() > 0 || (sawText && !sawToolResult) {
+				if len(parts) > 0 {
+					flushUser()
+				} else {
+					messages = append(messages, map[string]any{"role": "user", "content": text.String()})
+				}
 			}
 		}
 	}
@@ -151,22 +265,26 @@ func Parse(body []byte) ([]byte, bool, error) {
 	}
 	if len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))
-		for _, raw := range req.Tools {
+		for _, rawTool := range req.Tools {
 			var t struct {
 				Type        string          `json:"type"`
 				Name        string          `json:"name"`
 				Description string          `json:"description"`
 				Schema      json.RawMessage `json:"input_schema"`
 			}
-			if json.Unmarshal(raw, &t) != nil || t.Type != "" || t.Name == "" || len(t.Schema) == 0 || !json.Valid(t.Schema) {
+			if json.Unmarshal(rawTool, &t) != nil {
+				return nil, false, errors.New(parseError)
+			}
+			validType := t.Type == "" || (opts.CompatMode && t.Type == "custom")
+			if !validType || t.Name == "" || len(t.Schema) == 0 || !json.Valid(t.Schema) {
 				return nil, false, errors.New(parseError)
 			}
 			tools = append(tools, map[string]any{"type": "function", "function": map[string]any{"name": t.Name, "description": t.Description, "parameters": json.RawMessage(t.Schema)}})
 		}
 		out["tools"] = tools
 	}
-	if len(req.ToolChoice) > 0 && !bytes.Equal(bytes.TrimSpace(req.ToolChoice), []byte("null")) {
-		choice, err := toolChoice(req.ToolChoice)
+	if len(req.ToolChoice) > 0 && !isJSONNull(req.ToolChoice) {
+		choice, err := toolChoice(req.ToolChoice, opts.DowngradeForcedToolChoice)
 		if err != nil {
 			return nil, false, errors.New(parseError)
 		}
@@ -177,6 +295,44 @@ func Parse(body []byte) ([]byte, bool, error) {
 		return nil, false, errors.New(parseError)
 	}
 	return encoded, req.Stream, nil
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+func parseImageSource(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 || isJSONNull(raw) {
+		return "", errors.New(parseError)
+	}
+	var src struct {
+		Type      string `json:"type"`
+		MediaType string `json:"media_type"`
+		Data      string `json:"data"`
+		URL       string `json:"url"`
+	}
+	if json.Unmarshal(raw, &src) != nil {
+		return "", errors.New(parseError)
+	}
+	switch src.Type {
+	case "base64":
+		media := strings.ToLower(strings.TrimSpace(src.MediaType))
+		data := strings.TrimSpace(src.Data)
+		if !strings.HasPrefix(media, "image/") || len(media) <= len("image/") || data == "" {
+			return "", errors.New(parseError)
+		}
+		return "data:" + media + ";base64," + data, nil
+	case "url":
+		target := strings.TrimSpace(src.URL)
+		parsed, err := url.Parse(target)
+		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+			return "", errors.New(parseError)
+		}
+		return target, nil
+	default:
+		return "", errors.New(parseError)
+	}
 }
 
 func rejectMarkers(raw []byte) bool {
@@ -231,7 +387,7 @@ func plainText(raw json.RawMessage) (string, error) {
 	}
 	return out.String(), nil
 }
-func toolChoice(raw json.RawMessage) (any, error) {
+func toolChoice(raw json.RawMessage, downgradeForced bool) (any, error) {
 	var c struct {
 		Type string `json:"type"`
 		Name string `json:"name"`
@@ -248,20 +404,30 @@ func toolChoice(raw json.RawMessage) (any, error) {
 		return "required", nil
 	case "tool":
 		if c.Name != "" {
+			if downgradeForced {
+				return "required", nil
+			}
 			return map[string]any{"type": "function", "function": map[string]string{"name": c.Name}}, nil
 		}
 	}
 	return nil, errors.New(parseError)
 }
 
-// 上游 reasoning 没有可验证的 Anthropic 签名语义，因此绝不将其包装为 thinking block。
-// Complete 转换上游 completion；只转发上游明确报告的 usage。
+// Complete 以默认严格选项转换上游 completion；只转发上游明确报告的 usage。
 func Complete(c protocol.Completion, id string) (any, error) {
+	return CompleteWithOptions(c, id, Options{})
+}
+
+// CompleteWithOptions 按选项转换上游 completion；开启 IncludeReasoning 时映射无签名 thinking 块。
+func CompleteWithOptions(c protocol.Completion, id string, opts Options) (any, error) {
 	if len(c.Choices) == 0 {
 		return nil, errors.New("missing completion choice")
 	}
 	m := c.Choices[0].Message
-	blocks := make([]map[string]any, 0, 1+len(m.ToolCalls))
+	blocks := make([]map[string]any, 0, 2+len(m.ToolCalls))
+	if opts.IncludeReasoning && m.Reasoning != "" {
+		blocks = append(blocks, map[string]any{"type": "thinking", "thinking": m.Reasoning})
+	}
 	if m.Content != "" {
 		blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
 	}
@@ -278,7 +444,7 @@ func Complete(c protocol.Completion, id string) (any, error) {
 		}
 		blocks = append(blocks, map[string]any{"type": "tool_use", "id": call.ID, "name": call.Function.Name, "input": input})
 	}
-	if blocks == nil {
+	if len(blocks) == 0 {
 		blocks = append(blocks, map[string]any{"type": "text", "text": ""})
 	}
 	usage := protocol.ReadUsage(c.Usage)
@@ -308,8 +474,11 @@ func stopReason(reason string) string {
 type streamAdapter struct {
 	id, model         string
 	emit              protocol.Emit
+	includeReasoning  bool
 	started, finished bool
 	next              int
+	thinkingOpen      bool
+	thinkingIndex     int
 	textOpen          bool
 	toolBlocks        map[int]int
 	open              map[int]bool
@@ -319,7 +488,29 @@ type streamAdapter struct {
 }
 
 func NewStream(id, model string, created int64, emit protocol.Emit) protocol.Stream {
-	return &streamAdapter{id: id, model: model, emit: emit, toolBlocks: map[int]int{}, open: map[int]bool{}}
+	return NewStreamWithOptions(id, model, created, emit, Options{})
+}
+
+func NewStreamWithOptions(id, model string, created int64, emit protocol.Emit, opts Options) protocol.Stream {
+	return &streamAdapter{id: id, model: model, emit: emit, includeReasoning: opts.IncludeReasoning, toolBlocks: map[int]int{}, open: map[int]bool{}}
+}
+
+func (s *streamAdapter) closeThinking() error {
+	if !s.thinkingOpen || !s.open[s.thinkingIndex] {
+		return nil
+	}
+	s.open[s.thinkingIndex] = false
+	s.thinkingOpen = false
+	return s.emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": s.thinkingIndex})
+}
+
+func (s *streamAdapter) closeText() error {
+	if !s.textOpen || !s.open[s.textIndex] {
+		return nil
+	}
+	s.open[s.textIndex] = false
+	s.textOpen = false
+	return s.emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": s.textIndex})
 }
 func (s *streamAdapter) start() error {
 	if s.started {
@@ -344,7 +535,25 @@ func (s *streamAdapter) Push(c protocol.Chunk) error {
 		return nil
 	}
 	choice := c.Choices[0]
+	if s.includeReasoning && choice.Delta.Reasoning != "" {
+		if !s.thinkingOpen {
+			idx := s.next
+			s.next++
+			s.thinkingIndex = idx
+			s.thinkingOpen = true
+			s.open[idx] = true
+			if err := s.emit("content_block_start", map[string]any{"type": "content_block_start", "index": idx, "content_block": map[string]any{"type": "thinking", "thinking": ""}}); err != nil {
+				return err
+			}
+		}
+		if err := s.emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.thinkingIndex, "delta": map[string]any{"type": "thinking_delta", "thinking": choice.Delta.Reasoning}}); err != nil {
+			return err
+		}
+	}
 	if choice.Delta.Content != "" {
+		if err := s.closeThinking(); err != nil {
+			return err
+		}
 		if !s.textOpen {
 			idx := s.next
 			s.next++
@@ -360,6 +569,12 @@ func (s *streamAdapter) Push(c protocol.Chunk) error {
 		}
 	}
 	for _, call := range choice.Delta.ToolCalls {
+		if err := s.closeThinking(); err != nil {
+			return err
+		}
+		if err := s.closeText(); err != nil {
+			return err
+		}
 		upstream := 0
 		if call.Index != nil {
 			upstream = *call.Index

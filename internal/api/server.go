@@ -11,9 +11,11 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/onprs/workbuddy-free/internal/adminauth"
 	"github.com/onprs/workbuddy-free/internal/gate"
+	"github.com/onprs/workbuddy-free/internal/protocol"
 	"github.com/onprs/workbuddy-free/internal/protocol/anthropic"
 	"github.com/onprs/workbuddy-free/internal/protocol/responses"
 	"github.com/onprs/workbuddy-free/internal/provider"
@@ -25,12 +27,13 @@ const maxImportBody = 16 << 20
 const maxChatBody = 8 << 20
 
 type Server struct {
-	Store    *store.Store
-	Gateway  *gate.Gateway
-	Provider *provider.Client
-	Auth     *adminauth.Service
-	APIKey   string
-	Version  string
+	Store      *store.Store
+	Gateway    *gate.Gateway
+	Provider   *provider.Client
+	Auth       *adminauth.Service
+	APIKey     string
+	Version    string
+	LogDropped func() uint64
 }
 
 func (s *Server) ManagementHandler() http.Handler {
@@ -70,17 +73,68 @@ func (s *Server) requestIDs(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	count, err := s.Store.AccountCount(r.Context())
+func (s *Server) runtimeMetrics(ctx context.Context) (map[string]any, error) {
+	count, err := s.Store.AccountCount(ctx)
 	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "storage_error", "存储暂时不可用")
-		return
+		return nil, err
+	}
+	accounts, states, err := s.Store.AccountSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	var active, exhausted, cooling, invalid, disabled, expired int
+	for _, account := range accounts {
+		st := states[account.ID]
+		switch gate.EffectiveStatus(account, st, now) {
+		case "Active":
+			active++
+		case "Exhausted":
+			exhausted++
+		case "RateLimited", "Error":
+			cooling++
+		case "Invalid":
+			invalid++
+		case "Disabled":
+			disabled++
+		case "Expired":
+			expired++
+		}
+	}
+	inFlight := 0
+	if s.Gateway != nil {
+		inFlight, _ = s.Gateway.Concurrency()
+	}
+	var logDropped uint64
+	if s.LogDropped != nil {
+		logDropped = s.LogDropped()
 	}
 	version := s.Version
 	if version == "" {
 		version = "dev"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": version, "account_count": count})
+	return map[string]any{
+		"status":             "ok",
+		"version":            version,
+		"account_count":      count,
+		"accounts_active":    active,
+		"accounts_exhausted": exhausted,
+		"accounts_cooling":   cooling,
+		"accounts_invalid":   invalid,
+		"accounts_disabled":  disabled,
+		"accounts_expired":   expired,
+		"in_flight":          inFlight,
+		"log_dropped":        logDropped,
+	}, nil
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	summary, err := s.runtimeMetrics(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "storage_error", "存储暂时不可用")
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
 }
 
 func (s *Server) requireAdmin(next http.Handler) http.Handler {
@@ -128,7 +182,7 @@ func (s *Server) requireAPIKey(next http.Handler) http.Handler {
 func (s *Server) modelRoute(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
-		models, stale, err := s.Gateway.Models(r.Context())
+		models, stale, err := s.Gateway.ModelsForKey(r.Context(), requestKeyID(r))
 		if err != nil {
 			var apiErr *gate.APIError
 			if errors.As(err, &apiErr) {
@@ -153,6 +207,15 @@ func (s *Server) modelRoute(w http.ResponseWriter, r *http.Request) {
 			if model.MaxOutputTokens > 0 {
 				item["max_output_tokens"] = model.MaxOutputTokens
 			}
+			if model.SupportsImages != nil {
+				item["supports_images"] = *model.SupportsImages
+			}
+			if model.SupportsReasoning != nil {
+				item["supports_reasoning"] = *model.SupportsReasoning
+			}
+			if model.SupportsToolCall != nil {
+				item["supports_tool_call"] = *model.SupportsToolCall
+			}
 			data = append(data, item)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
@@ -167,7 +230,7 @@ func (s *Server) modelRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if gate.IsUnsupportedMedia(body) {
-			modelError(w, r, http.StatusBadRequest, "invalid_request_error", "unsupported_content", "当前上游没有可验证的非文本输入支持")
+			modelError(w, r, http.StatusBadRequest, "invalid_request_error", "unsupported_content", "仅支持文本与图片（image_url）输入，当前请求包含不支持的内容类型或无效图片格式")
 			return
 		}
 		s.Gateway.Chat(w, r, requestID(r), requestKeyID(r), body)
@@ -186,15 +249,49 @@ func (s *Server) adaptedCompletion(w http.ResponseWriter, r *http.Request) {
 		modelError(w, r, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "请求超过 8 MiB 或无法读取")
 		return
 	}
-	format := gate.Format{Name: "openai_responses", IDPrefix: "resp_", Complete: responses.Complete, Stream: responses.NewStream}
-	parse := responses.Parse
+	settings := s.Gateway.Settings()
+	var format gate.Format
+	var parse func([]byte) ([]byte, bool, error)
 	if r.URL.Path == "/v1/messages" {
-		format = gate.Format{Name: "anthropic_messages", IDPrefix: "msg_", Complete: anthropic.Complete, Stream: anthropic.NewStream}
-		parse = anthropic.Parse
-		if len(r.Header.Values("anthropic-beta")) > 0 {
-			modelError(w, r, http.StatusBadRequest, "invalid_request_error", "unsupported_feature", "不支持 Anthropic beta 功能")
-			return
+		if betas := r.Header.Values("anthropic-beta"); len(betas) > 0 {
+			if !settings.ProtocolCompatMode || anthropic.UnsupportedBetaHeader(betas) {
+				modelError(w, r, http.StatusBadRequest, "invalid_request_error", "unsupported_feature", "不支持 Anthropic beta 功能")
+				return
+			}
 		}
+		opts := anthropic.Options{
+			CompatMode:                settings.ProtocolCompatMode,
+			IncludeReasoning:          settings.ProtocolReasoningPassthrough,
+			DowngradeForcedToolChoice: settings.DowngradeForcedToolChoice,
+		}
+		format = gate.Format{
+			Name:     "anthropic_messages",
+			IDPrefix: "msg_",
+			Complete: func(c protocol.Completion, id string) (any, error) {
+				return anthropic.CompleteWithOptions(c, id, opts)
+			},
+			Stream: func(id, model string, created int64, emit protocol.Emit) protocol.Stream {
+				return anthropic.NewStreamWithOptions(id, model, created, emit, opts)
+			},
+		}
+		parse = func(b []byte) ([]byte, bool, error) { return anthropic.ParseWithOptions(b, opts) }
+	} else {
+		opts := responses.Options{
+			CompatMode:                settings.ProtocolCompatMode,
+			IncludeReasoning:          settings.ProtocolReasoningPassthrough,
+			DowngradeForcedToolChoice: settings.DowngradeForcedToolChoice,
+		}
+		format = gate.Format{
+			Name:     "openai_responses",
+			IDPrefix: "resp_",
+			Complete: func(c protocol.Completion, id string) (any, error) {
+				return responses.CompleteWithOptions(c, id, opts)
+			},
+			Stream: func(id, model string, created int64, emit protocol.Emit) protocol.Stream {
+				return responses.NewStreamWithOptions(id, model, created, emit, opts)
+			},
+		}
+		parse = func(b []byte) ([]byte, bool, error) { return responses.ParseWithOptions(b, opts) }
 	}
 	chat, _, err := parse(body)
 	if err != nil {
@@ -264,15 +361,23 @@ func readLimited(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, e
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any, limit int64) error {
 	body, err := readLimited(w, r, limit)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "请求体超过大小限制")
+		} else {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request", "无法读取请求内容")
+		}
 		return err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "请求 JSON 格式无效或包含未知字段")
 		return err
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "请求包含多余的 JSON")
 		return errors.New("请求包含多余的 JSON")
 	}
 	return nil

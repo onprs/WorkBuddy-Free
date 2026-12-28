@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -54,11 +55,11 @@ func mapStream(ctx context.Context, r io.Reader, stream protocol.Stream, metrics
 		}
 		objects, err := decodeJSONObjects(data)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", errUpstreamSSEMalformed, err)
 		}
 		for _, object := range objects {
 			if isUpstreamError(object) {
-				return errors.New("upstream error event")
+				return errUpstreamSSEError
 			}
 			payload, err := json.Marshal(object)
 			if err != nil {
@@ -97,7 +98,7 @@ func mapStream(ctx context.Context, r io.Reader, stream protocol.Stream, metrics
 		}
 		if data, ok := strings.CutPrefix(line, "data:"); ok {
 			if event.Len()+len(data)+1 > maxSSEFrame {
-				return errors.New("upstream SSE event exceeded size limit")
+				return errSSEFrameTooLarge
 			}
 			if event.Len() > 0 {
 				event.WriteByte('\n')
@@ -109,6 +110,9 @@ func mapStream(ctx context.Context, r io.Reader, stream protocol.Stream, metrics
 		return err
 	}
 	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return errSSEFrameTooLarge
+		}
 		return err
 	}
 	if event.Len() > 0 {
@@ -117,7 +121,7 @@ func mapStream(ctx context.Context, r io.Reader, stream protocol.Stream, metrics
 		}
 	}
 	if !finished {
-		return errors.New("upstream SSE missing finish reason")
+		return errUpstreamStreamEOF
 	}
 	return stream.Finish()
 }

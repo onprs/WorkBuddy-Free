@@ -11,6 +11,7 @@ import (
 
 type Settings struct {
 	Strategy               string `json:"strategy"`
+	StickyMode             string `json:"sticky_mode"`
 	GlobalConcurrency      int    `json:"global_concurrency"`
 	AccountConcurrency     int    `json:"account_concurrency"`
 	RequestTimeoutSeconds  int    `json:"request_timeout_seconds"`
@@ -21,13 +22,16 @@ type Settings struct {
 	CheckinWindowStart     string `json:"checkin_window_start"`
 	CheckinWindowEnd       string `json:"checkin_window_end"`
 	CheckinRetryEnd        string `json:"checkin_retry_end"`
-	AutoWelfareEnabled     bool   `json:"auto_welfare_enabled"`
-	AutoQuotaSyncEnabled   bool   `json:"auto_quota_sync_enabled"`
+	AutoWelfareEnabled           bool   `json:"auto_welfare_enabled"`
+	AutoQuotaSyncEnabled         bool   `json:"auto_quota_sync_enabled"`
+	ProtocolCompatMode           bool   `json:"protocol_compat_mode"`
+	ProtocolReasoningPassthrough bool   `json:"protocol_reasoning_passthrough"`
+	DowngradeForcedToolChoice    bool   `json:"downgrade_forced_tool_choice"`
 }
 
 func DefaultSettings() Settings {
 	return Settings{
-		Strategy: "round_robin", GlobalConcurrency: 32, AccountConcurrency: 4,
+		Strategy: "round_robin", StickyMode: "failover", GlobalConcurrency: 32, AccountConcurrency: 4,
 		RequestTimeoutSeconds: 300, RefreshIntervalSeconds: 60, LogRetentionDays: 14,
 		AutoCheckinEnabled: true, CheckinWindowStart: "08:00", CheckinWindowEnd: "09:30", CheckinRetryEnd: "10:00",
 		AutoWelfareEnabled: false, AutoQuotaSyncEnabled: true,
@@ -51,8 +55,10 @@ func (s Settings) Validate() error {
 	endMin, err2 := ParseClockMinute(s.CheckinWindowEnd)
 	retryMin, err3 := ParseClockMinute(s.CheckinRetryEnd)
 	switch {
-	case s.Strategy != "round_robin" && s.Strategy != "least_connections":
+	case s.Strategy != "round_robin" && s.Strategy != "least_connections" && s.Strategy != "expiry_first" && s.Strategy != "quota_weighted":
 		return errors.New("调度策略无效")
+	case s.StickyMode != "" && s.StickyMode != "failover" && s.StickyMode != "strict":
+		return errors.New("粘性会话模式无效")
 	case s.GlobalConcurrency < 1 || s.GlobalConcurrency > 1024:
 		return errors.New("全局并发须介于 1 和 1024")
 	case s.AccountConcurrency < 1 || s.AccountConcurrency > s.GlobalConcurrency:
@@ -90,10 +96,16 @@ func readSettings(ctx context.Context, db interface {
 	if err := json.Unmarshal(raw, &settings); err != nil {
 		return settings, err
 	}
+	if settings.StickyMode == "" {
+		settings.StickyMode = "failover"
+	}
 	return settings, settings.Validate()
 }
 
 func (s *Store) SaveSettings(ctx context.Context, value Settings) error {
+	if value.StickyMode == "" {
+		value.StickyMode = "failover"
+	}
 	if err := value.Validate(); err != nil {
 		return err
 	}

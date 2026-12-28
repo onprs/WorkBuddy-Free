@@ -28,6 +28,8 @@ type Gateway struct {
 	catalog        map[string]catalogCache
 	catalogFlights map[string]*catalogFlight
 	catalogSlots   chan struct{}
+	negMu          sync.RWMutex
+	modelNegCache  map[modelNegKey]modelNegEntry
 	flightMu       sync.Mutex
 	flights        map[string]*refreshFlight
 	checkinMu      sync.Mutex
@@ -41,7 +43,8 @@ func New(db *store.Store, upstream *provider.Client, logger *slog.Logger) *Gatew
 		logger = slog.Default()
 	}
 	return &Gateway{Store: db, Provider: upstream, Logger: logger, scheduler: scheduler.New(),
-		catalog: make(map[string]catalogCache), catalogFlights: make(map[string]*catalogFlight), catalogSlots: make(chan struct{}, 4), flights: make(map[string]*refreshFlight),
+		catalog: make(map[string]catalogCache), catalogFlights: make(map[string]*catalogFlight), catalogSlots: make(chan struct{}, 4),
+		modelNegCache: make(map[modelNegKey]modelNegEntry), flights: make(map[string]*refreshFlight),
 		checkinActive: make(map[string]bool), nowFn: time.Now, randOffsetFn: randomCheckinOffset}
 }
 
@@ -99,6 +102,9 @@ func (g *Gateway) SetModelRule(ctx context.Context, rule store.ModelRule) error 
 }
 
 func (g *Gateway) Concurrency() (int, map[string]int) { return g.scheduler.Snapshot() }
+
+// UnbindAccount 解除所有绑定到指定账号的粘性会话。
+func (g *Gateway) UnbindAccount(id string) { g.scheduler.UnbindAccount(id) }
 
 func (g *Gateway) controlTimeout() time.Duration {
 	if g.Provider.ControlTimeout > 0 {

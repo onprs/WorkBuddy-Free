@@ -77,6 +77,8 @@ CREATE INDEX IF NOT EXISTS request_logs_account ON request_logs(account_id, star
 CREATE INDEX IF NOT EXISTS request_logs_model ON request_logs(model, started_at DESC);
 CREATE INDEX IF NOT EXISTS request_logs_key ON request_logs(key_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS request_logs_status ON request_logs(status, started_at DESC);
+CREATE INDEX IF NOT EXISTS request_logs_started_status ON request_logs(started_at DESC, status);
+CREATE INDEX IF NOT EXISTS request_logs_failed_started ON request_logs(started_at DESC) WHERE status >= 400 OR result <> 'success';
 CREATE TABLE IF NOT EXISTS account_usage (
  account_id TEXT PRIMARY KEY, requests INTEGER NOT NULL DEFAULT 0,
  input_tokens INTEGER, output_tokens INTEGER,
@@ -214,6 +216,37 @@ func (s *Store) QueryRequestLogs(ctx context.Context, f LogFilter) (items []Requ
 	return
 }
 
+// QueryRecentFailedRequestLogs 直接在 SQL 层过滤并倒序读取最近失败日志，避免全表分页扫描。
+func (s *Store) QueryRecentFailedRequestLogs(ctx context.Context, from time.Time, limit int) ([]RequestLog, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 5
+	}
+	query := `SELECT request_id,account_id,key_id,protocol,model,result,started_at,status,duration_ms,ttft_ms,input_tokens,output_tokens,total_tokens,cached_tokens FROM request_logs WHERE `
+	args := make([]any, 0, 2)
+	if !from.IsZero() {
+		query += `started_at >= ? AND `
+		args = append(args, from.UTC().UnixNano())
+	}
+	query += `(status >= 400 OR result <> 'success') ORDER BY started_at DESC, request_id LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]RequestLog, 0, limit)
+	for rows.Next() {
+		var l RequestLog
+		var ns int64
+		if err := rows.Scan(&l.RequestID, &l.AccountID, &l.KeyID, &l.Protocol, &l.Model, &l.Result, &ns, &l.Status, &l.DurationMS, &l.TTFTMS, &l.InputTokens, &l.OutputTokens, &l.TotalTokens, &l.CachedTokens); err != nil {
+			return nil, err
+		}
+		l.StartedAt = time.Unix(0, ns).UTC()
+		items = append(items, l)
+	}
+	return items, rows.Err()
+}
+
 func logWhere(f LogFilter) (string, []any) {
 	w := []string{"1=1"}
 	a := []any{}
@@ -256,7 +289,7 @@ func (s *Store) UsageSummary(ctx context.Context, f LogFilter) (UsageSummary, er
 	w, a := logWhere(f)
 	var in, out, total sql.NullInt64
 	var ttft, success sql.NullFloat64
-	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*),SUM(input_tokens),SUM(output_tokens),SUM(total_tokens),AVG(ttft_ms),AVG(CASE WHEN status>=200 AND status<400 AND result NOT IN ('stream_error','client_cancelled') THEN 1.0 ELSE 0.0 END) FROM request_logs"+w, a...).Scan(&u.Requests, &in, &out, &total, &ttft, &success)
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*),SUM(input_tokens),SUM(output_tokens),SUM(total_tokens),AVG(ttft_ms),AVG(CASE WHEN status>=200 AND status<400 AND (result='' OR result='success') THEN 1.0 ELSE 0.0 END) FROM request_logs"+w, a...).Scan(&u.Requests, &in, &out, &total, &ttft, &success)
 	if err != nil {
 		return u, err
 	}

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -33,11 +34,21 @@ type Service struct {
 	bootstrapSet    bool
 	authRequired    bool
 	secureCookie    bool
+	trustedProxies  []netip.Prefix
+	persistSessions bool
 	mu              sync.Mutex
 	sessions        map[[32]byte]time.Time
 	attempts        map[string]attempt
 	work            chan struct{}
 	confirmFailures attempt
+}
+
+type Options struct {
+	Bootstrap       string
+	SecureCookie    bool
+	AuthRequired    bool
+	TrustedProxies  []netip.Prefix
+	PersistSessions bool
 }
 
 type attempt struct {
@@ -50,7 +61,45 @@ func New(db *store.Store, bootstrap string, secureCookie bool) *Service {
 }
 
 func NewWithOptions(db *store.Store, bootstrap string, secureCookie, authRequired bool) *Service {
-	return &Service{db: db, bootstrapHash: sha256.Sum256([]byte(bootstrap)), bootstrapSet: bootstrap != "", authRequired: authRequired, secureCookie: secureCookie, sessions: make(map[[32]byte]time.Time), attempts: make(map[string]attempt), work: make(chan struct{}, 2)}
+	return NewWithConfig(db, Options{
+		Bootstrap:    bootstrap,
+		SecureCookie: secureCookie,
+		AuthRequired: authRequired,
+	})
+}
+
+func NewWithConfig(db *store.Store, opts Options) *Service {
+	var trusted []netip.Prefix
+	if len(opts.TrustedProxies) > 0 {
+		trusted = append([]netip.Prefix(nil), opts.TrustedProxies...)
+	}
+	s := &Service{
+		db:              db,
+		bootstrapHash:   sha256.Sum256([]byte(opts.Bootstrap)),
+		bootstrapSet:    opts.Bootstrap != "",
+		authRequired:    opts.AuthRequired,
+		secureCookie:    opts.SecureCookie,
+		trustedProxies:  trusted,
+		persistSessions: opts.PersistSessions && db != nil,
+		sessions:        make(map[[32]byte]time.Time),
+		attempts:        make(map[string]attempt),
+		work:            make(chan struct{}, 2),
+	}
+	if s.persistSessions {
+		now := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = db.PruneExpiredAdminSessions(ctx, now)
+		if loaded, err := db.ListActiveAdminSessions(ctx, now); err == nil {
+			for k, exp := range loaded {
+				if len(s.sessions) >= maxSessions {
+					break
+				}
+				s.sessions[k] = exp
+			}
+		}
+		cancel()
+	}
+	return s
 }
 
 func (s *Service) AuthRequired() bool { return s.authRequired }
@@ -94,14 +143,14 @@ func (s *Service) Handler() http.Handler {
 			if c, err := r.Cookie(cookieName); err == nil {
 				s.remove(c.Value)
 			}
-			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: s.secureCookie, SameSite: http.SameSiteStrictMode})
+			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: s.isHTTPS(r), SameSite: http.SameSiteStrictMode})
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodPost:
 			if !s.sameOrigin(r) {
 				s.fail(w, http.StatusForbidden, "forbidden")
 				return
 			}
-			ip := clientIP(r)
+			ip := s.clientIP(r)
 			if !s.allow(ip) {
 				s.fail(w, http.StatusTooManyRequests, "rate_limited")
 				return
@@ -208,12 +257,16 @@ func (s *Service) Authorized(r *http.Request) bool {
 	key := sha256.Sum256([]byte(c.Value))
 	now := time.Now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	expires, ok := s.sessions[key]
 	if !ok || !now.Before(expires) {
 		delete(s.sessions, key)
+		s.mu.Unlock()
+		if ok && s.persistSessions {
+			_ = s.db.DeleteAdminSession(r.Context(), key)
+		}
 		return false
 	}
+	s.mu.Unlock()
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && !s.sameOrigin(r) {
 		return false
 	}
@@ -248,6 +301,7 @@ func (s *Service) issue(w http.ResponseWriter, r *http.Request) {
 	value := base64.RawURLEncoding.EncodeToString(raw[:])
 	key := sha256.Sum256([]byte(value))
 	now := time.Now()
+	expires := now.Add(sessionTTL)
 	s.mu.Lock()
 	for k, exp := range s.sessions {
 		if !now.Before(exp) {
@@ -259,10 +313,67 @@ func (s *Service) issue(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
-	s.sessions[key] = now.Add(sessionTTL)
+	s.sessions[key] = expires
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: value, Path: "/", Expires: now.Add(sessionTTL), MaxAge: int(sessionTTL.Seconds()), HttpOnly: true, Secure: s.secureCookie || r.TLS != nil, SameSite: http.SameSiteStrictMode})
+	if s.persistSessions {
+		_ = s.db.PruneExpiredAdminSessions(r.Context(), now)
+		if err := s.db.SaveAdminSession(r.Context(), key, expires); err != nil {
+			s.mu.Lock()
+			delete(s.sessions, key)
+			s.mu.Unlock()
+			s.fail(w, http.StatusInternalServerError, "unavailable")
+			return
+		}
+	}
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: value, Path: "/", Expires: expires, MaxAge: int(sessionTTL.Seconds()), HttpOnly: true, Secure: s.isHTTPS(r), SameSite: http.SameSiteStrictMode})
 	s.write(w, http.StatusOK, map[string]bool{"authenticated": true})
+}
+
+func (s *Service) isTrustedProxy(r *http.Request) bool {
+	if len(s.trustedProxies) == 0 {
+		return false
+	}
+	addr, ok := parsePeerAddr(r.RemoteAddr)
+	if !ok {
+		return false
+	}
+	return s.addrTrusted(addr)
+}
+
+func (s *Service) addrTrusted(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, prefix := range s.trustedProxies {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePeerAddr(remote string) (netip.Addr, bool) {
+	host := strings.TrimSpace(remote)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func (s *Service) isHTTPS(r *http.Request) bool {
+	if s.secureCookie || r.TLS != nil {
+		return true
+	}
+	if !s.isTrustedProxy(r) {
+		return false
+	}
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if idx := strings.IndexByte(proto, ','); idx >= 0 {
+		proto = proto[:idx]
+	}
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
 }
 
 func (s *Service) sameOrigin(r *http.Request) bool {
@@ -274,11 +385,43 @@ func (s *Service) sameOrigin(r *http.Request) bool {
 		return r.Header.Get("Sec-Fetch-Site") == "same-origin"
 	}
 	scheme := "http"
-	if s.secureCookie || r.TLS != nil {
+	if s.isHTTPS(r) {
 		scheme = "https"
 	}
 	return strings.EqualFold(origin, scheme+"://"+r.Host)
 }
+
+func (s *Service) clientIP(r *http.Request) string {
+	remote := clientIP(r)
+	if !s.isTrustedProxy(r) {
+		return remote
+	}
+	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+		if addr, err := netip.ParseAddr(cf); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		var fallback string
+		for i := len(parts) - 1; i >= 0; i-- {
+			addr, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
+			if err != nil {
+				continue
+			}
+			addr = addr.Unmap()
+			fallback = addr.String()
+			if !s.addrTrusted(addr) {
+				return addr.String()
+			}
+		}
+		if fallback != "" {
+			return fallback
+		}
+	}
+	return remote
+}
+
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil {
@@ -336,6 +479,11 @@ func (s *Service) remove(value string) {
 	s.mu.Lock()
 	delete(s.sessions, key)
 	s.mu.Unlock()
+	if s.persistSessions {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.db.DeleteAdminSession(ctx, key)
+		cancel()
+	}
 }
 func (s *Service) bootstrapEmpty() bool { return !s.bootstrapSet }
 

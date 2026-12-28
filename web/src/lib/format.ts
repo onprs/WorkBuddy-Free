@@ -20,8 +20,22 @@ export function maskProxy(value?: string): string {
   if (!value) return '—'
   try { return `${new URL(value).protocol}//••••••` } catch { return '••••••' }
 }
-export function logError(log: RequestLog): string { return log.error_message || log.error || '' }
+const resultLabels: Record<string, string> = {
+  upstream_sse_error: '上游返回流式错误帧',
+  sse_frame_too_large: '上游流式事件超过大小上限',
+  upstream_stream_eof: '上游流式响应提前断流',
+  upstream_sse_malformed: '上游流式事件格式损坏',
+  stream_error: '流式传输异常中断',
+  client_cancelled: '客户端主动取消请求',
+  request_timeout: '上游请求超时',
+}
+export function logError(log: RequestLog): string {
+  if (log.error_message || log.error) return log.error_message || log.error || ''
+  if (log.result && log.result !== 'success') return resultLabels[log.result] || log.result
+  return ''
+}
 export function logFailed(log: RequestLog): boolean {
   const value = typeof log.status === 'number' ? log.status : Number(log.status)
-  return Number.isFinite(value) && value >= 400
+  if (Number.isFinite(value) && value >= 400) return true
+  return !!log.result && log.result !== 'success'
 }

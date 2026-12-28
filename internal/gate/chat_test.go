@@ -310,3 +310,67 @@ func (w *testFlushWriter) Header() http.Header            { return w.header }
 func (w *testFlushWriter) WriteHeader(status int)         { w.status = status }
 func (w *testFlushWriter) Write(data []byte) (int, error) { return w.body.Write(data) }
 func (w *testFlushWriter) Flush()                         { w.flushes++ }
+
+func TestIsUnsupportedMediaAllowsImagesAndRejectsAudioOrInvalidURL(t *testing.T) {
+	allowed := []string{
+		`{"model":"m","messages":[{"role":"user","content":"plain"}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo=","detail":"low"}}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/pic.png","detail":"high"}}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":"data:image/jpeg;base64,/9j/"}]}]}`,
+	}
+	for _, body := range allowed {
+		if IsUnsupportedMedia([]byte(body)) {
+			t.Fatalf("expected allowed media payload to pass: %s", body)
+		}
+	}
+	if HasImageInput([]byte(allowed[0])) || !HasImageInput([]byte(allowed[1])) {
+		t.Fatal("HasImageInput detection mismatch")
+	}
+
+	rejected := []string{
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"f1"}}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:text/plain;base64,aGk="}}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"javascript:alert(1)"}}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png","detail":"ultra"}}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/;base64,AAAA"}}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,   "}}]}]}`,
+	}
+	for _, body := range rejected {
+		if !IsUnsupportedMedia([]byte(body)) {
+			t.Fatalf("expected invalid/unsupported media payload to be rejected: %s", body)
+		}
+	}
+}
+
+func TestClassifyStreamErrorsGranularCodes(t *testing.T) {
+	ctx := context.Background()
+	w1 := &testFlushWriter{header: make(http.Header)}
+	err1 := forwardSSE(w1, ctx, strings.NewReader("data: {\"error\":{\"message\":\"bad\"}}\n\n"))
+	if got := classifyStreamError(ctx, ctx, err1); got != "upstream_sse_error" {
+		t.Fatalf("upstream error classified as %q", got)
+	}
+	w2 := &testFlushWriter{header: make(http.Header)}
+	err2 := forwardSSE(w2, ctx, strings.NewReader("data: "+strings.Repeat("x", maxSSEFrame)+"\n\n"))
+	if got := classifyStreamError(ctx, ctx, err2); got != "sse_frame_too_large" {
+		t.Fatalf("oversize frame classified as %q", got)
+	}
+	w3 := &testFlushWriter{header: make(http.Header)}
+	err3 := forwardSSE(w3, ctx, strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n"))
+	if got := classifyStreamError(ctx, ctx, err3); got != "upstream_stream_eof" {
+		t.Fatalf("truncated stream classified as %q", got)
+	}
+	w4 := &testFlushWriter{header: make(http.Header)}
+	err4 := forwardSSE(w4, ctx, strings.NewReader("data: {broken}\n\n"))
+	if got := classifyStreamError(ctx, ctx, err4); got != "upstream_sse_malformed" {
+		t.Fatalf("malformed stream classified as %q", got)
+	}
+	// 非流式 aggregateSSE 也返回细分哨兵错误
+	if _, err := aggregateSSE(strings.NewReader("data: {\"error\":{\"message\":\"bad\"}}\n\n"), "m"); classifyStreamError(ctx, ctx, err) != "upstream_sse_error" {
+		t.Fatalf("aggregateSSE upstream error = %v", err)
+	}
+	if _, err := aggregateSSE(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"), "m"); classifyStreamError(ctx, ctx, err) != "upstream_stream_eof" {
+		t.Fatalf("aggregateSSE EOF error = %v", err)
+	}
+}

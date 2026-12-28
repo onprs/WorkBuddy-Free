@@ -112,16 +112,103 @@ func TestRequestLogsUnknownUsageAndStreamFailures(t *testing.T) {
 	if err := s.InsertRequestLogs(ctx, []RequestLog{
 		{RequestID: "unknown", AccountID: "acct", StartedAt: time.Now(), Status: 200},
 		{RequestID: "stream", AccountID: "acct", StartedAt: time.Now(), Status: 200, Result: "stream_error"},
+		{RequestID: "stream-eof", AccountID: "acct", StartedAt: time.Now(), Status: 200, Result: "upstream_stream_eof"},
 		{RequestID: "unowned", StartedAt: time.Now(), Status: 200},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	usage, err := s.AccountUsage(ctx)
-	if err != nil || usage["acct"].InputTokens != nil || usage["acct"].OutputTokens != nil || usage["acct"].TotalTokens != nil || usage["acct"].Requests != 2 {
+	if err != nil || usage["acct"].InputTokens != nil || usage["acct"].OutputTokens != nil || usage["acct"].TotalTokens != nil || usage["acct"].Requests != 3 {
 		t.Fatalf("unknown account usage = %#v err=%v", usage, err)
 	}
 	summary, err := s.UsageSummary(ctx, LogFilter{})
-	if err != nil || summary.SuccessRate == nil || *summary.SuccessRate != 2.0/3.0 {
+	if err != nil || summary.SuccessRate == nil || *summary.SuccessRate != 2.0/4.0 {
 		t.Fatalf("summary = %#v err=%v", summary, err)
 	}
+}
+
+func TestQueryRecentFailedRequestLogsSQLFilterAndIndex(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "failed_logs.db"), make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	dayStart := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	logs := make([]RequestLog, 0, 260)
+	// 昨日失败日志不应进入今日查询
+	logs = append(logs, RequestLog{
+		RequestID: "yesterday-fail", AccountID: "a1", Model: "m", Result: "upstream_error",
+		StartedAt: dayStart.Add(-time.Minute), Status: 502,
+	})
+	for i := range 250 {
+		logs = append(logs, RequestLog{
+			RequestID: "ok-" + time.Duration(i).String(), AccountID: "a1", Model: "m", Result: "success",
+			StartedAt: dayStart.Add(time.Duration(i) * time.Second), Status: 200,
+		})
+	}
+	for i := range 7 {
+		status := 502
+		result := "upstream_error"
+		if i == 6 {
+			status = 200
+			result = "stream_error"
+		}
+		logs = append(logs, RequestLog{
+			RequestID: "fail-" + string(rune('0'+i)), AccountID: "a1", Model: "m", Result: result,
+			StartedAt: dayStart.Add(time.Duration(300+i) * time.Second), Status: status,
+		})
+	}
+	if err := s.InsertRequestLogs(ctx, logs); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.QueryRecentFailedRequestLogs(ctx, dayStart, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIDs := []string{"fail-6", "fail-5", "fail-4", "fail-3", "fail-2"}
+	if len(got) != len(wantIDs) {
+		t.Fatalf("got %d failed logs, want %d: %#v", len(got), len(wantIDs), got)
+	}
+	for i, want := range wantIDs {
+		if got[i].RequestID != want {
+			t.Fatalf("failed[%d] = %q, want %q", i, got[i].RequestID, want)
+		}
+	}
+
+	// 验证 SQLite 查询计划命中失败日志部分索引
+	rows, err := s.db.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT request_id FROM request_logs WHERE started_at >= ? AND (status >= 400 OR result <> 'success') ORDER BY started_at DESC, request_id LIMIT 5`, dayStart.UnixNano())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	usedIndex := false
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if detail != "" && (containsSubstring(detail, "request_logs_failed_started") || containsSubstring(detail, "request_logs_started")) {
+			usedIndex = true
+		}
+	}
+	if !usedIndex {
+		t.Fatal("expected SQLite query plan to use request_logs index")
+	}
+}
+
+func containsSubstring(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexString(s, sub) >= 0)
+}
+
+func indexString(s, sub string) int {
+	for i := 0; i <= len(s)-len(sub); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
 }

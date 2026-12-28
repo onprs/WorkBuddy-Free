@@ -13,8 +13,9 @@ const defaultSystemPrompt = "You are a helpful assistant."
 
 // ChatOptions 携带单次 Chat 调用的上下文参数，不修改原始账号凭据。
 type ChatOptions struct {
-	SessionID        string
-	DefaultMaxTokens int64
+	SessionID                 string
+	DefaultMaxTokens          int64
+	DowngradeForcedToolChoice bool
 }
 
 // nullableTopLevelKeys 列出客户端 SDK 常见序列化为 null 的顶层可选字段。
@@ -40,6 +41,10 @@ var nullableTopLevelKeys = []string{
 // 三个协议入口（Chat Completions、Responses、Anthropic Messages）在转译后
 // 均经由此函数做统一出站整理。
 func prepareChatRequestBody(raw []byte, defaultMaxTokens int64) ([]byte, error) {
+	return prepareChatRequestBodyWithOptions(raw, defaultMaxTokens, false)
+}
+
+func prepareChatRequestBodyWithOptions(raw []byte, defaultMaxTokens int64, downgradeForcedToolChoice bool) ([]byte, error) {
 	var request map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &request); err != nil {
 		return nil, err
@@ -57,7 +62,7 @@ func prepareChatRequestBody(raw []byte, defaultMaxTokens int64) ([]byte, error) 
 
 	normalizeOutputBudget(request, defaultMaxTokens)
 	normalizeReasoningEffort(request)
-	if err := normalizeToolsAndChoice(request); err != nil {
+	if err := normalizeToolsAndChoice(request, downgradeForcedToolChoice); err != nil {
 		return nil, err
 	}
 	if err := normalizeMessages(request); err != nil {
@@ -135,7 +140,7 @@ func normalizeReasoningEffort(request map[string]json.RawMessage) {
 	}
 }
 
-func normalizeToolsAndChoice(request map[string]json.RawMessage) error {
+func normalizeToolsAndChoice(request map[string]json.RawMessage, downgradeForcedToolChoice bool) error {
 	hasTools := false
 	if rawTools, exists := request["tools"]; exists {
 		if isJSONNull(rawTools) {
@@ -166,7 +171,7 @@ func normalizeToolsAndChoice(request map[string]json.RawMessage) error {
 		delete(request, "tool_choice")
 		return nil
 	}
-	normalized, err := normalizeToolChoice(rawChoice)
+	normalized, err := normalizeToolChoiceWithOptions(rawChoice, downgradeForcedToolChoice)
 	if err != nil {
 		return err
 	}
@@ -212,12 +217,15 @@ func normalizeSingleMessage(msg map[string]json.RawMessage) {
 		role = "system"
 	}
 
-	// 将纯 text 内容块数组合并为纯字符串，兼容严格要求字符串 content 的上游模型路由。
+	// 将纯 text 内容块数组合并为纯字符串，兼容严格要求字符串 content 的上游模型路由；
+	// 含 image_url 时保留数组，并将字符串简写 image_url 规范化为对象 {"url": ...}（上游严格校验对象结构）。
 	if contentRaw, exists := msg["content"]; exists {
 		if text, ok := flattenTextContentArray(contentRaw); ok {
 			if encoded, err := json.Marshal(text); err == nil {
 				msg["content"] = encoded
 			}
+		} else if normalized, changed := normalizeImageContentArray(contentRaw); changed {
+			msg["content"] = normalized
 		}
 	}
 
@@ -290,6 +298,43 @@ func flattenTextContentArray(raw json.RawMessage) (string, bool) {
 		out.WriteString(text)
 	}
 	return out.String(), true
+}
+
+func normalizeImageContentArray(raw json.RawMessage) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
+	}
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, false
+	}
+	changed := false
+	for _, item := range items {
+		var typ string
+		if json.Unmarshal(item["type"], &typ) != nil || typ != "image_url" {
+			continue
+		}
+		imgRaw, ok := item["image_url"]
+		if !ok {
+			continue
+		}
+		var urlStr string
+		if json.Unmarshal(imgRaw, &urlStr) == nil {
+			if encoded, err := json.Marshal(map[string]string{"url": urlStr}); err == nil {
+				item["image_url"] = encoded
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return nil, false
+	}
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return nil, false
+	}
+	return encoded, true
 }
 
 // mergeAdjacentAssistantToolCalls 合并相邻的同轮并行 tool_calls assistant 消息，

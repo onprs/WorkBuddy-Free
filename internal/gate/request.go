@@ -1,17 +1,25 @@
 package gate
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/onprs/workbuddy-free/internal/credential"
 	"github.com/onprs/workbuddy-free/internal/protocol"
 	"github.com/onprs/workbuddy-free/internal/provider"
+	"github.com/onprs/workbuddy-free/internal/scheduler"
 	"github.com/onprs/workbuddy-free/internal/store"
 )
+
+const maxCrossAccountAttempts = 3
 
 type StreamMetrics struct {
 	StartedAt time.Time
@@ -81,52 +89,117 @@ func (g *Gateway) Complete(w http.ResponseWriter, r *http.Request, requestID, ke
 		request["model"], _ = json.Marshal(model)
 		body, _ = json.Marshal(request)
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(g.Settings().RequestTimeoutSeconds)*time.Second)
+	settings := g.Settings()
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(settings.RequestTimeoutSeconds)*time.Second)
 	defer cancel()
-	account, release, err := g.selectAccount(ctx, r, keyID, model)
-	if err != nil {
-		fail(err)
+	entry.Model = input.Model
+
+	stickyKey := sessionKey(r, keyID)
+	sticky := stickyKey != ([32]byte{})
+	requireImages := HasImageInput(body)
+	exclude := make(map[string]struct{}, maxCrossAccountAttempts)
+	maxAttempts := maxCrossAccountAttempts
+	var (
+		response *http.Response
+		release  func()
+		lastErr  error
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
+		account, rel, totalCandidates, selErr := g.selectAccount(ctx, r, keyID, model, requireImages, exclude)
+		if selErr != nil {
+			if lastErr != nil {
+				break
+			}
+			fail(selErr)
+			return
+		}
+		if attempt == 0 {
+			maxAttempts = min(maxCrossAccountAttempts, max(1, totalCandidates))
+		}
+		entry.AccountID = account.ID
+		account, freshErr := g.freshAccount(ctx, account)
+		if freshErr != nil {
+			rel()
+			exclude[account.ID] = struct{}{}
+			lastErr = freshErr
+			if !canRetryAcrossAccounts(ctx, r.Context(), freshErr, sticky, settings.StickyMode) {
+				break
+			}
+			if sticky && settings.StickyMode != scheduler.StickyStrict {
+				g.scheduler.Unbind(stickyKey, account.ID)
+			}
+			continue
+		}
+		if !account.Enabled {
+			rel()
+			exclude[account.ID] = struct{}{}
+			lastErr = errNoAccount
+			if sticky && settings.StickyMode == scheduler.StickyStrict {
+				break
+			}
+			if sticky {
+				g.scheduler.Unbind(stickyKey, account.ID)
+			}
+			continue
+		}
+		chatOpts := provider.ChatOptions{
+			SessionID:                 sessionID,
+			DefaultMaxTokens:          g.modelMaxOutputTokens(account, model),
+			DowngradeForcedToolChoice: settings.DowngradeForcedToolChoice,
+		}
+		resp, chatErr := g.Provider.Chat(g.accountContext(ctx, account), account, body, chatOpts)
+		refreshFailed := false
+		if unauthorized(chatErr) && account.RefreshToken != "" {
+			refreshed, refreshErr := g.refresh(ctx, account)
+			if refreshErr == nil && !refreshed.Enabled {
+				refreshErr = errNoAccount
+			}
+			if refreshErr == nil {
+				account = refreshed
+				chatOpts.DefaultMaxTokens = g.modelMaxOutputTokens(account, model)
+				resp, chatErr = g.Provider.Chat(g.accountContext(ctx, account), account, body, chatOpts)
+			} else {
+				chatErr = refreshErr
+				refreshFailed = true
+			}
+		}
+		if chatErr == nil {
+			response = resp
+			release = rel
+			lastErr = nil
+			break
+		}
+		rel()
+		g.logUpstreamFailure(account, input.Model, chatErr)
+		if !refreshFailed {
+			g.handleAttemptFailure(ctx, account, model, chatErr)
+		}
+		exclude[account.ID] = struct{}{}
+		lastErr = chatErr
+		if !canRetryAcrossAccounts(ctx, r.Context(), chatErr, sticky, settings.StickyMode) {
+			break
+		}
+		if sticky && settings.StickyMode != scheduler.StickyStrict {
+			g.scheduler.Unbind(stickyKey, account.ID)
+		}
+	}
+	if response == nil {
+		if lastErr == nil {
+			lastErr = errNoAccount
+		}
+		fail(lastErr)
 		return
 	}
 	defer release()
-	entry.Model, entry.AccountID = input.Model, account.ID
-	account, err = g.freshAccount(ctx, account)
-	if err != nil {
-		fail(err)
-		return
-	}
-	if !account.Enabled {
-		fail(errNoAccount)
-		return
-	}
-	chatOpts := provider.ChatOptions{
-		SessionID:        sessionID,
-		DefaultMaxTokens: g.modelMaxOutputTokens(account, model),
-	}
-	response, err := g.Provider.Chat(g.accountContext(ctx, account), account, body, chatOpts)
-	if unauthorized(err) && account.RefreshToken != "" {
-		account, err = g.refresh(ctx, account)
-		if err == nil && !account.Enabled {
-			err = errNoAccount
-		}
-		if err == nil {
-			chatOpts.DefaultMaxTokens = g.modelMaxOutputTokens(account, model)
-			response, err = g.Provider.Chat(g.accountContext(ctx, account), account, body, chatOpts)
-		}
-	}
-	if err != nil {
-		var upstream *provider.UpstreamError
-		if errors.As(err, &upstream) {
-			g.Logger.Warn("chat_upstream_failed", "region", account.Region, "account_id", account.ID, "model", input.Model, "upstream_status", upstream.StatusCode, "upstream_code", upstream.Code)
-		} else {
-			g.Logger.Warn("chat_upstream_failed", "region", account.Region, "account_id", account.ID, "model", input.Model, "error_class", "transport_or_schema")
-		}
-		g.observeFailure(ctx, account, err)
-		fail(err)
-		return
-	}
 	defer response.Body.Close()
 	if input.Stream {
+		var err error
 		if format.Stream == nil {
 			err = forwardSSE(w, ctx, response.Body, metrics)
 		} else {
@@ -142,18 +215,16 @@ func (g *Gateway) Complete(w http.ResponseWriter, r *http.Request, requestID, ke
 			}
 		}
 		if err != nil {
-			entry.Result = "stream_error"
-			if r.Context().Err() != nil {
-				entry.Result = "client_cancelled"
-			} else if ctx.Err() != nil {
-				entry.Result = "request_timeout"
-			}
+			entry.Result = classifyStreamError(ctx, r.Context(), err)
 		}
 		return
 	}
 	result, err := aggregateSSE(response.Body, model, metrics)
 	if err != nil {
-		fail(streamError(ctx))
+		apiErr := streamError(ctx)
+		entry.Status = apiErr.Status
+		entry.Result = classifyStreamError(ctx, r.Context(), err)
+		WriteError(w, format.Name, apiErr)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -177,6 +248,130 @@ func (g *Gateway) Complete(w http.ResponseWriter, r *http.Request, requestID, ke
 	}
 	if _, err := w.Write(result); err != nil {
 		entry.Result = "client_cancelled"
+	}
+}
+
+func (g *Gateway) logUpstreamFailure(account credential.Credential, model string, err error) {
+	var upstream *provider.UpstreamError
+	if errors.As(err, &upstream) {
+		g.Logger.Warn("chat_upstream_failed", "region", account.Region, "account_id", account.ID, "model", model, "upstream_status", upstream.StatusCode, "upstream_code", upstream.Code)
+	} else {
+		g.Logger.Warn("chat_upstream_failed", "region", account.Region, "account_id", account.ID, "model", model, "error_class", "transport_or_schema")
+	}
+}
+
+func (g *Gateway) handleAttemptFailure(ctx context.Context, account credential.Credential, model string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	var upstream *provider.UpstreamError
+	if errors.As(err, &upstream) {
+		if upstream.StatusCode == http.StatusBadRequest && (upstream.Code == 11158 || upstream.Code == 11166) {
+			g.markModelUnavailable(account.ID, model, upstream.Code)
+			return
+		}
+		g.observeFailure(ctx, account, err)
+		return
+	}
+	if isTransportError(err) {
+		if markErr := g.Store.MarkAccountHealth(ctx, account, "Error", "upstream_transport_error", g.now().Add(15*time.Second)); markErr != nil {
+			g.Logger.Warn("account_health_write_failed", "region", account.Region)
+		}
+	}
+}
+
+func isTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var upstream *provider.UpstreamError
+	if errors.As(err, &upstream) {
+		return false
+	}
+	var unsupported *provider.UnsupportedFeatureError
+	if errors.As(err, &unsupported) {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return false
+	}
+	if errors.Is(err, credential.ErrInvalidDeviceToken) || errors.Is(err, provider.ErrQuotaUnsupported) || errors.Is(err, provider.ErrCheckinUnsupported) {
+		return false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func canRetryAcrossAccounts(ctx, reqCtx context.Context, err error, sticky bool, stickyMode string) bool {
+	if err == nil || reqCtx.Err() != nil || ctx.Err() != nil {
+		return false
+	}
+	var unsupported *provider.UnsupportedFeatureError
+	if errors.As(err, &unsupported) {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.Code == "upstream_credential_expired" || apiErr.Code == "no_available_account" {
+			return !sticky || stickyMode != scheduler.StickyStrict
+		}
+		return false
+	}
+	var upstream *provider.UpstreamError
+	if errors.As(err, &upstream) {
+		switch upstream.StatusCode {
+		case http.StatusUnauthorized, http.StatusPaymentRequired:
+			return !sticky || stickyMode != scheduler.StickyStrict
+		case http.StatusForbidden:
+			if upstream.Code == 11140 {
+				return !sticky || stickyMode != scheduler.StickyStrict
+			}
+			return false
+		case http.StatusBadRequest:
+			switch upstream.Code {
+			case 11128, 11158, 11166:
+				return !sticky || stickyMode != scheduler.StickyStrict
+			default:
+				return false
+			}
+		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+			return !sticky
+		default:
+			return false
+		}
+	}
+	if isTransportError(err) {
+		return !sticky
+	}
+	return false
+}
+
+func classifyStreamError(ctx, reqCtx context.Context, err error) string {
+	if reqCtx.Err() != nil {
+		return "client_cancelled"
+	}
+	if ctx.Err() != nil {
+		return "request_timeout"
+	}
+	switch {
+	case errors.Is(err, errUpstreamSSEError):
+		return "upstream_sse_error"
+	case errors.Is(err, errSSEFrameTooLarge), errors.Is(err, bufio.ErrTooLong):
+		return "sse_frame_too_large"
+	case errors.Is(err, errUpstreamStreamEOF), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "upstream_stream_eof"
+	case errors.Is(err, errUpstreamSSEMalformed):
+		return "upstream_sse_malformed"
+	default:
+		return "stream_error"
 	}
 }
 
@@ -237,6 +432,8 @@ func mapProviderError(err error) *APIError {
 				value = &APIError{Status: http.StatusBadGateway, Type: "server_error", Code: "upstream_channel_verification", Message: "upstream rejected the request during channel verification"}
 			case 11115:
 				value = &APIError{Status: 400, Type: "invalid_request_error", Code: "context_length_exceeded", Message: "request prompt exceeds upstream context length limit"}
+			case 11135:
+				value = &APIError{Status: 400, Type: "invalid_request_error", Code: "invalid_image_data", Message: "upstream could not decode or does not support the provided image"}
 			case 11158:
 				value = &APIError{Status: 400, Type: "invalid_request_error", Code: "upstream_model_not_in_plan", Message: "upstream account plan does not include this model"}
 			case 11166:

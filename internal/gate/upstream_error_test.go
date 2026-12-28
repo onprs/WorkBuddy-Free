@@ -36,6 +36,10 @@ func TestMapProviderErrorIdentifiesChannelVerificationAndLimits(t *testing.T) {
 	if offlineErr.Status != http.StatusBadRequest || offlineErr.Type != "invalid_request_error" || offlineErr.Code != "upstream_model_offline" {
 		t.Fatalf("mapped offline model error = %#v", offlineErr)
 	}
+	imgErr := mapProviderError(&provider.UpstreamError{StatusCode: http.StatusBadRequest, Code: 11135, Message: "invalid image data"})
+	if imgErr.Status != http.StatusBadRequest || imgErr.Type != "invalid_request_error" || imgErr.Code != "invalid_image_data" {
+		t.Fatalf("mapped image error = %#v", imgErr)
+	}
 	restricted := mapProviderError(&provider.UpstreamError{StatusCode: http.StatusForbidden, Code: 11140, Message: "request illegal"})
 	if restricted.Status != http.StatusBadGateway || restricted.Code != "upstream_account_restricted" {
 		t.Fatalf("mapped restricted error = %#v", restricted)

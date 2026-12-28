@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoadCreatesPrivateStableSecrets(t *testing.T) {
@@ -79,5 +80,27 @@ func TestLoadRejectsShortAdminKeyAndBadMasterKey(t *testing.T) {
 	t.Setenv("WG_MASTER_KEY", "bad")
 	if _, err := Load(); err == nil {
 		t.Fatal("invalid master key accepted")
+	}
+}
+
+func TestLoadTrustedProxiesPersistSessionsAndShutdownDefault(t *testing.T) {
+	t.Setenv("WG_ADMIN_ADDR", "127.0.0.1:18080")
+	t.Setenv("WG_API_ADDR", "127.0.0.1:18081")
+	t.Setenv("WG_DATA_DIR", t.TempDir())
+	t.Setenv("WG_ADMIN_KEY", "")
+	t.Setenv("WG_API_KEY", "")
+	t.Setenv("WG_MASTER_KEY", "")
+	t.Setenv("WG_TRUSTED_PROXIES", "127.0.0.1, ::1, 172.16.0.0/12")
+	t.Setenv("WG_ADMIN_PERSIST_SESSIONS", "false")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ShutdownTimeout != 30*time.Second || cfg.AdminPersistSessions || len(cfg.TrustedProxies) != 3 {
+		t.Fatalf("unexpected loaded config: shutdown=%v persist=%v proxies=%v", cfg.ShutdownTimeout, cfg.AdminPersistSessions, cfg.TrustedProxies)
+	}
+	t.Setenv("WG_TRUSTED_PROXIES", "not-an-ip")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid WG_TRUSTED_PROXIES accepted")
 	}
 }

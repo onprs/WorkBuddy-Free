@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,33 +16,49 @@ import (
 )
 
 type Config struct {
-	AdminAddr           string
-	APIAddr             string
-	DataDir             string
-	AdminKey            string
-	AdminKeyFile        string
-	AdminAuthEnabled    bool
-	AdminSecureCookie   bool
-	APIKey              string
-	IntlDeviceToken     string
-	IntlDeviceTokenFile string
-	MasterKey           []byte
-	UpstreamTimeout     time.Duration
-	ShutdownTimeout     time.Duration
+	AdminAddr            string
+	APIAddr              string
+	DataDir              string
+	AdminKey             string
+	AdminKeyFile         string
+	AdminAuthEnabled     bool
+	AdminSecureCookie    bool
+	AdminPersistSessions bool
+	TrustedProxies       []netip.Prefix
+	APIKey               string
+	IntlDeviceToken      string
+	IntlDeviceTokenFile  string
+	MasterKey            []byte
+	UpstreamTimeout      time.Duration
+	ShutdownTimeout      time.Duration
 }
 
 func Load() (Config, error) {
+	persistSessions := true
+	if raw := strings.TrimSpace(os.Getenv("WG_ADMIN_PERSIST_SESSIONS")); raw != "" {
+		if strings.EqualFold(raw, "false") || raw == "0" {
+			persistSessions = false
+		} else if !strings.EqualFold(raw, "true") && raw != "1" {
+			return Config{}, errors.New("WG_ADMIN_PERSIST_SESSIONS must be true or false")
+		}
+	}
+	trustedProxies, err := parseTrustedProxies(os.Getenv("WG_TRUSTED_PROXIES"))
+	if err != nil {
+		return Config{}, fmt.Errorf("WG_TRUSTED_PROXIES: %w", err)
+	}
 	c := Config{
-		AdminAddr:           env("WG_ADMIN_ADDR", "127.0.0.1:8080"),
-		APIAddr:             env("WG_API_ADDR", "127.0.0.1:8081"),
-		DataDir:             env("WG_DATA_DIR", "./data"),
-		APIKey:              strings.TrimSpace(os.Getenv("WG_API_KEY")),
-		IntlDeviceToken:     strings.TrimSpace(os.Getenv("WG_INTL_DEVICE_TOKEN")),
-		IntlDeviceTokenFile: env("WG_INTL_DEVICE_TOKEN_FILE", ""),
-		AdminAuthEnabled:    strings.EqualFold(strings.TrimSpace(os.Getenv("WG_ADMIN_AUTH")), "true"),
-		AdminSecureCookie:   strings.EqualFold(strings.TrimSpace(os.Getenv("WG_ADMIN_COOKIE_SECURE")), "true"),
-		UpstreamTimeout:     30 * time.Second,
-		ShutdownTimeout:     10 * time.Second,
+		AdminAddr:            env("WG_ADMIN_ADDR", "127.0.0.1:8080"),
+		APIAddr:              env("WG_API_ADDR", "127.0.0.1:8081"),
+		DataDir:              env("WG_DATA_DIR", "./data"),
+		APIKey:               strings.TrimSpace(os.Getenv("WG_API_KEY")),
+		IntlDeviceToken:      strings.TrimSpace(os.Getenv("WG_INTL_DEVICE_TOKEN")),
+		IntlDeviceTokenFile:  env("WG_INTL_DEVICE_TOKEN_FILE", ""),
+		AdminAuthEnabled:     strings.EqualFold(strings.TrimSpace(os.Getenv("WG_ADMIN_AUTH")), "true"),
+		AdminSecureCookie:    strings.EqualFold(strings.TrimSpace(os.Getenv("WG_ADMIN_COOKIE_SECURE")), "true"),
+		AdminPersistSessions: persistSessions,
+		TrustedProxies:       trustedProxies,
+		UpstreamTimeout:      30 * time.Second,
+		ShutdownTimeout:      30 * time.Second,
 	}
 	if err := validAddr(c.AdminAddr); err != nil {
 		return Config{}, fmt.Errorf("WG_ADMIN_ADDR: %w", err)
@@ -114,6 +131,32 @@ func validAddr(addr string) error {
 		return errors.New("must be a host:port address")
 	}
 	return nil
+}
+
+func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		if prefix, err := netip.ParsePrefix(item); err == nil {
+			out = append(out, prefix.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(item)
+		if err != nil {
+			return nil, fmt.Errorf("invalid IP or CIDR %q", item)
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
 }
 
 func loadOrCreateToken(path string) (string, error) {

@@ -18,8 +18,66 @@ import (
 
 var ErrInvalidCredential = errors.New("credential is missing a valid access token")
 var ErrInvalidDeviceToken = errors.New("device token must be single-line visible ASCII and at most 131072 bytes")
+var ErrInvalidGroup = errors.New("account group must be at most 64 bytes and contain no commas or control characters")
+var ErrInvalidTags = errors.New("account tags must contain at most 16 items, each at most 64 bytes with no commas or control characters")
 
-const MaxDeviceTokenBytes = 131072
+const (
+	MaxDeviceTokenBytes = 131072
+	MaxGroupBytes       = 64
+	MaxTagCount         = 16
+)
+
+// NormalizeGroup 规范化并校验账号分组名；空值表示未分组。
+func NormalizeGroup(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	if len(value) > MaxGroupBytes || hasForbiddenLabelRune(value) {
+		return "", ErrInvalidGroup
+	}
+	return value, nil
+}
+
+// NormalizeTags 规范化、去重并校验账号标签列表。
+func NormalizeTags(tags []string) ([]string, error) {
+	if len(tags) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(tags))
+	seen := make(map[string]struct{}, len(tags))
+	for _, raw := range tags {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		if len(item) > MaxGroupBytes || hasForbiddenLabelRune(item) {
+			return nil, ErrInvalidTags
+		}
+		key := strings.ToLower(item)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, item)
+		if len(out) > MaxTagCount {
+			return nil, ErrInvalidTags
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func hasForbiddenLabelRune(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f || r == ',' {
+			return true
+		}
+	}
+	return false
+}
 
 // NormalizeDeviceToken 校验并裁剪真实桌面端 X-Device-Token；空值表示未提供。
 func NormalizeDeviceToken(value string) (string, error) {
@@ -50,6 +108,8 @@ type Credential struct {
 	DeviceToken  string    `json:"device_token,omitempty"`
 	ExpiresAt    int64     `json:"expires_at,omitempty"`
 	Note         string    `json:"note,omitempty"`
+	Group        string    `json:"group,omitempty"`
+	Tags         []string  `json:"tags,omitempty"`
 	ProxyID      string    `json:"proxy_id,omitempty"`
 	Enabled      bool      `json:"enabled"`
 	CreatedAt    time.Time `json:"created_at"`
@@ -69,16 +129,22 @@ type Metadata struct {
 	ExpiresAt      int64     `json:"expires_at,omitempty"`
 	Enabled        bool      `json:"enabled"`
 	Note           string    `json:"note,omitempty"`
+	Group          string    `json:"group,omitempty"`
+	Tags           []string  `json:"tags,omitempty"`
 	ProxyID        string    `json:"proxy_id,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 func (c Credential) Public() Metadata {
+	var tags []string
+	if len(c.Tags) > 0 {
+		tags = append([]string(nil), c.Tags...)
+	}
 	return Metadata{ID: c.ID, Region: c.Region, UID: c.UID, EnterpriseID: c.EnterpriseID,
 		Nickname: c.Nickname, Domain: c.Domain, AccessToken: mask(c.AccessToken),
 		HasRefresh: c.RefreshToken != "", HasDeviceToken: c.DeviceToken != "", ExpiresAt: c.ExpiresAt, Enabled: c.Enabled,
-		Note: c.Note, ProxyID: c.ProxyID, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt}
+		Note: c.Note, Group: c.Group, Tags: tags, ProxyID: c.ProxyID, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt}
 }
 
 func mask(token string) string {
@@ -198,6 +264,26 @@ func parseOne(value any, defaultRegion string) (Credential, error) {
 		Enabled:      true,
 		CreatedAt:    time.Now().UTC(),
 		UpdatedAt:    time.Now().UTC(),
+	}
+	if rawGroup := firstString(root, "group", "account_group"); rawGroup != "" {
+		group, err := NormalizeGroup(rawGroup)
+		if err != nil {
+			return Credential{}, err
+		}
+		c.Group = group
+	}
+	if rawTags, ok := root["tags"].([]any); ok && len(rawTags) > 0 {
+		list := make([]string, 0, len(rawTags))
+		for _, item := range rawTags {
+			if s, ok := item.(string); ok {
+				list = append(list, s)
+			}
+		}
+		tags, err := NormalizeTags(list)
+		if err != nil {
+			return Credential{}, err
+		}
+		c.Tags = tags
 	}
 	deviceToken := firstString(auth, "deviceToken", "device_token")
 	if deviceToken == "" {
@@ -339,6 +425,16 @@ func Validate(c Credential) error {
 		token, err := NormalizeDeviceToken(c.DeviceToken)
 		if err != nil || token != c.DeviceToken {
 			return ErrInvalidDeviceToken
+		}
+	}
+	if c.Group != "" {
+		if _, err := NormalizeGroup(c.Group); err != nil {
+			return err
+		}
+	}
+	if len(c.Tags) > 0 {
+		if _, err := NormalizeTags(c.Tags); err != nil {
+			return err
 		}
 	}
 	if c.Region != "cn" && c.Region != "intl" {

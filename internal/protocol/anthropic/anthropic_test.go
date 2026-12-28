@@ -3,6 +3,7 @@ package anthropic
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/onprs/workbuddy-free/internal/protocol"
@@ -184,5 +185,153 @@ func TestStreamInterleavesToolBlocksAndFails(t *testing.T) {
 	bad := NewStream("x", "m", 0, func(string, any) error { return errors.New("emit failure") })
 	if err := bad.Finish(); err == nil {
 		t.Fatal("expected emit error")
+	}
+}
+
+func TestCompatModeReasoningAndForcedToolChoice(t *testing.T) {
+	claudeCodeBody := []byte(`{
+		"model": "claude-sonnet",
+		"max_tokens": 1024,
+		"metadata": {"user_id": "u1"},
+		"service_tier": "auto",
+		"thinking": {"type": "enabled", "budget_tokens": 2048},
+		"system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+		"messages": [
+			{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]},
+			{"role": "assistant", "content": [{"type": "thinking", "thinking": "prior", "signature": "sig-1"}, {"type": "redacted_thinking", "data": "xyz"}, {"type": "text", "text": "ok"}]},
+			{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1"}]}
+		],
+		"tools": [{"type": "custom", "name": "lookup", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral"}}],
+		"tool_choice": {"type": "tool", "name": "lookup"}
+	}`)
+	// 严格模式下拒绝
+	if _, _, err := Parse(claudeCodeBody); err == nil {
+		t.Fatal("strict mode should reject metadata/cache_control/thinking")
+	}
+	// 兼容模式 + 降级强制 tool_choice 通过
+	got, _, err := ParseWithOptions(claudeCodeBody, Options{CompatMode: true, DowngradeForcedToolChoice: true})
+	if err != nil {
+		t.Fatalf("compat ParseWithOptions failed: %v", err)
+	}
+	var translated map[string]any
+	if err := json.Unmarshal(got, &translated); err != nil {
+		t.Fatal(err)
+	}
+	if translated["tool_choice"] != "required" {
+		t.Fatalf("expected forced tool_choice downgraded to required, got %#v", translated["tool_choice"])
+	}
+	// 语义破坏项在兼容模式下仍拒绝
+	for _, bad := range [][]byte{
+		[]byte(`{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"image","source":{}}]}]}`),
+		[]byte(`{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}}]}]}`),
+		[]byte(`{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"computer_20250124","name":"computer","input_schema":{"type":"object"}}]}`),
+	} {
+		if _, _, err := ParseWithOptions(bad, Options{CompatMode: true}); err == nil {
+			t.Fatalf("compat mode unexpectedly accepted semantic-breaking payload: %s", bad)
+		}
+	}
+
+	// 合法图片块（base64 与 url）在严格与兼容模式下均正确转译为 OpenAI image_url
+	imgReq := []byte(`{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}},{"type":"image","source":{"type":"url","url":"https://example.com/pic.jpg"}}]}]}`)
+	imgChat, _, err := Parse(imgReq)
+	if err != nil {
+		t.Fatalf("valid Anthropic image request rejected: %v", err)
+	}
+	if !strings.Contains(string(imgChat), `"type":"image_url"`) || !strings.Contains(string(imgChat), `"data:image/png;base64,iVBORw0KGgo="`) || !strings.Contains(string(imgChat), `"https://example.com/pic.jpg"`) {
+		t.Fatalf("unexpected Anthropic image translation: %s", imgChat)
+	}
+	if UnsupportedBetaHeader([]string{"prompt-caching-2024-07-31, claude-code-20250219, interleaved-thinking-2025-05-14"}) {
+		t.Fatal("safe hint betas should be ignored in compat mode")
+	}
+	if !UnsupportedBetaHeader([]string{"prompt-caching-2024-07-31, computer-use-2025-01-24"}) {
+		t.Fatal("computer-use beta should still be rejected")
+	}
+
+	// 非流式思考内容映射
+	var comp protocol.Completion
+	comp.Model = "m"
+	comp.Choices = append(comp.Choices, struct {
+		Message      protocol.Message `json:"message"`
+		FinishReason string           `json:"finish_reason"`
+	}{Message: protocol.Message{Reasoning: "step by step", Content: "final"}, FinishReason: "stop"})
+	strictVal, err := Complete(comp, "msg_s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	strictResp, _ := json.Marshal(strictVal)
+	if strings.Contains(string(strictResp), `"thinking"`) {
+		t.Fatalf("strict Complete should omit reasoning: %s", strictResp)
+	}
+	reasonVal, err := CompleteWithOptions(comp, "msg_r", Options{IncludeReasoning: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reasonResp, _ := json.Marshal(reasonVal)
+	if !strings.Contains(string(reasonResp), `"type":"thinking"`) || !strings.Contains(string(reasonResp), `"step by step"`) || strings.Contains(string(reasonResp), `"signature"`) {
+		t.Fatalf("reasoning Complete unexpected: %s", reasonResp)
+	}
+
+	// 流式思考内容映射：thinking 块先开先闭，随后再开 text 块
+	var names []string
+	var deltaTypes []string
+	st := NewStreamWithOptions("msg_st", "m", 1, func(name string, payload any) error {
+		names = append(names, name)
+		b, _ := json.Marshal(payload)
+		var obj map[string]any
+		_ = json.Unmarshal(b, &obj)
+		if name == "content_block_delta" {
+			deltaTypes = append(deltaTypes, obj["delta"].(map[string]any)["type"].(string))
+		}
+		return nil
+	}, Options{IncludeReasoning: true})
+	_ = st.Push(chunk(protocol.Message{Reasoning: "hmm"}, ""))
+	_ = st.Push(chunk(protocol.Message{Content: "ans"}, "stop"))
+	if err := st.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if len(deltaTypes) != 2 || deltaTypes[0] != "thinking_delta" || deltaTypes[1] != "text_delta" {
+		t.Fatalf("unexpected stream delta types: %v (events=%v)", deltaTypes, names)
+	}
+}
+
+func TestSingleToolResultDoesNotEmitTrailingEmptyUserAndStreamClosesTextBeforeTool(t *testing.T) {
+	body := []byte(`{"model":"m","max_tokens":64,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"ping","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"pong"}]}]}`)
+	got, _, err := Parse(body)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	var parsed struct {
+		Messages []struct {
+			Role       string `json:"role"`
+			ToolCallID string `json:"tool_call_id"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(got, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Messages) != 3 || parsed.Messages[2].Role != "tool" || parsed.Messages[2].ToolCallID != "t1" {
+		t.Fatalf("expected 3 messages without trailing empty user message, got %s", got)
+	}
+
+	// 流式输出 text 后紧接 tool_use，应先发 index=0 的 content_block_stop 再发 index=1 的 content_block_start
+	var trace []string
+	idx0 := 0
+	st := NewStream("msg_seq", "m", 1, func(name string, payload any) error {
+		b, _ := json.Marshal(payload)
+		var obj map[string]any
+		_ = json.Unmarshal(b, &obj)
+		if name == "content_block_start" || name == "content_block_stop" {
+			trace = append(trace, name+":"+string(rune('0'+int(obj["index"].(float64)))))
+		}
+		return nil
+	})
+	_ = st.Push(chunk(protocol.Message{Content: "checking"}, ""))
+	_ = st.Push(chunk(protocol.Message{ToolCalls: []protocol.ToolCall{{Index: &idx0, ID: "c1", Function: protocol.Function{Name: "lookup", Arguments: `{}`}}}}, "tool_calls"))
+	if err := st.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"content_block_start:0", "content_block_stop:0", "content_block_start:1", "content_block_stop:1"}
+	if strings.Join(trace, ",") != strings.Join(want, ",") {
+		t.Fatalf("block lifecycle order = %v, want %v", trace, want)
 	}
 }

@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { computed, onScopeDispose, ref } from 'vue'
+import { computed, onMounted, onScopeDispose, ref } from 'vue'
 import { NAlert, NButton, NCheckbox, NSelect } from 'naive-ui'
 import ModalPanel from './ModalPanel.vue'
 import Icon from './Icon.vue'
 import { admin, api, messageOf } from '../lib/api'
-import type { OAuthAccountInfo, OAuthPoll, OAuthStart } from '../lib/contracts'
+import type { Account, OAuthAccountInfo, OAuthPoll, OAuthStart } from '../lib/contracts'
 import { date, region as formatRegion } from '../lib/format'
 
+const props = defineProps<{ targetAccount?: Account }>()
 const emit = defineEmits<{ changed: []; close: [] }>()
-const region = ref('cn')
+const region = ref(props.targetAccount?.region || 'cn')
 const forceLogin = ref(true)
 const flow = ref<OAuthStart>()
 const waiting = ref(false)
@@ -28,6 +29,9 @@ let wakeListening = false
 
 const activeRegion = computed(() => flow.value?.region || region.value)
 const busy = computed(() => starting.value || confirming.value)
+const isReauth = computed(() => !!props.targetAccount)
+const targetLabel = computed(() => props.targetAccount?.nickname || props.targetAccount?.uid || props.targetAccount?.id || '')
+const targetMismatch = computed(() => !!(props.targetAccount && pending.value?.account && pending.value.account.id !== props.targetAccount.id))
 
 function onWake() {
   if (document.visibilityState === 'hidden') return
@@ -224,6 +228,12 @@ function handleClose() {
   emit('close')
 }
 
+onMounted(() => {
+  if (props.targetAccount) {
+    void start()
+  }
+})
+
 onScopeDispose(() => {
   stopPolling()
   window.clearTimeout(copyTimer)
@@ -232,9 +242,12 @@ onScopeDispose(() => {
 </script>
 
 <template>
-  <ModalPanel title="OAuth 授权接入" :busy="busy" @close="handleClose">
+  <ModalPanel :title="isReauth ? '重新授权账号' : 'OAuth 授权接入'" :busy="busy" @close="handleClose">
     <div class="form-stack">
-      <p class="muted">选择账号所属区域后，在官方页面完成登录与授权。请核对最终授权账号后确认导入网关。</p>
+      <NAlert v-if="isReauth && targetAccount" type="info">
+        正在为 {{ formatRegion(targetAccount.region) }} 账号「{{ targetLabel }}」重新授权，请在官方页面使用同一账号完成登录。
+      </NAlert>
+      <p v-else class="muted">选择账号所属区域后，在官方页面完成登录与授权。请核对最终授权账号后确认导入网关。</p>
       <NAlert v-if="error" type="error" closable @close="error = ''">{{ error }}</NAlert>
 
       <template v-if="imported">
@@ -258,7 +271,10 @@ onScopeDispose(() => {
           <div><dt>UID</dt><dd class="break-text">{{ pending.account.uid || pending.account.id }}</dd></div>
           <div><dt>接入方式</dt><dd>{{ pending.exists ? '覆盖更新已有账号' : '新增账号' }}</dd></div>
         </dl>
-        <NAlert v-if="pending.exists" type="warning" title="网关中已存在该账号">
+        <NAlert v-if="targetMismatch" type="error" title="授权账号与待重新授权的原账号不一致">
+          当前返回账号为「{{ pending.account.nickname || pending.account.uid || pending.account.id }}」，与目标账号「{{ targetLabel }}」不同。如需刷新原账号，请点击「放弃并换号重试」并改用无痕窗口登录原账号。
+        </NAlert>
+        <NAlert v-else-if="pending.exists" type="warning" title="网关中已存在该账号">
           若当前是浏览器沿用原登录态触发了快速登录、尚未切换到新账号，请点击「放弃并换号重试」并复制新链接到浏览器无痕窗口打开；如确实需要刷新此账号凭据，请点击「确认覆盖更新」。
         </NAlert>
         <NAlert v-else type="info">

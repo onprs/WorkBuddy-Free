@@ -544,6 +544,7 @@ button:focus-visible,a:focus-visible { outline: 2px solid color-mix(in srgb,var(
 .usage-detail .n-progress { min-width: 100px; flex: 1 }
 .create-key {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   gap: 12px;
   padding: 16px 18px;
@@ -551,7 +552,7 @@ button:focus-visible,a:focus-visible { outline: 2px solid color-mix(in srgb,var(
   background: var(--surface-2);
   border-radius: 0 0 11px 11px;
 }
-.create-key .field { flex: 1 }
+.create-key .field { flex: 1 1 180px }
 .secret-modal { width: min(540px,calc(100vw - 28px)); border: 1px solid var(--line); border-radius: 12px }
 .secret-modal .n-card-header { padding: 18px 20px; border-bottom: 1px solid var(--line) }
 .secret-modal .n-card__content { padding: 20px }

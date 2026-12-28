@@ -45,6 +45,12 @@ func CheckinDay(now time.Time) string {
 	return now.In(beijingZone).Format("2006-01-02")
 }
 
+// StartOfCheckinDay 返回与每日签到一致的北京时间（UTC+8）当日零点时刻，供仪表盘统计统一口径。
+func StartOfCheckinDay(now time.Time) time.Time {
+	n := now.In(beijingZone)
+	return time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, beijingZone)
+}
+
 func checkinWindows(now time.Time, settings store.Settings) (time.Time, time.Time, time.Time) {
 	n := now.In(beijingZone)
 	startMin, err1 := store.ParseClockMinute(settings.CheckinWindowStart)
@@ -151,8 +157,9 @@ func (g *Gateway) checkinAccount(ctx context.Context, id string, withWelfare boo
 	states, err := g.Store.AccountStates(ctx)
 	if err == nil {
 		st := states[id]
-		if st.ReadyAt > g.now().Unix() {
-			return CheckinActionResult{}, coolingError(time.Unix(st.ReadyAt, 0))
+		now := g.now()
+		if st.ReadyAt > now.Unix() {
+			return CheckinActionResult{}, coolingError(time.Unix(st.ReadyAt, 0), now)
 		}
 	}
 

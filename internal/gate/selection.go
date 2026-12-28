@@ -14,22 +14,35 @@ import (
 
 var errNoAccount = &APIError{Status: 503, Type: "server_error", Code: "no_available_account", Message: "no active WorkBuddy credential is configured for this request"}
 var errNoModel = &APIError{Status: 404, Type: "invalid_request_error", Code: "model_not_found", Message: "model is disabled or not available to the configured accounts"}
+var errNoImageSupport = &APIError{Status: 400, Type: "invalid_request_error", Code: "unsupported_content", Message: "the selected model does not support image input"}
 var errStore = &APIError{Status: 500, Type: "server_error", Code: "storage_error", Message: "gateway storage is unavailable"}
 
-func (g *Gateway) selectAccount(ctx context.Context, request *http.Request, keyID, model string) (credential.Credential, func(), error) {
+func (g *Gateway) selectAccount(ctx context.Context, request *http.Request, keyID, model string, requireImages bool, exclude map[string]struct{}) (credential.Credential, func(), int, error) {
 	accounts, states, err := g.Store.AccountSnapshot(ctx)
 	if err != nil {
-		return credential.Credential{}, nil, errStore
+		return credential.Credential{}, nil, 0, errStore
 	}
 	settings := g.Settings()
-	now := time.Now()
+	scope := g.Store.APIKeyScope(keyID)
+	now := g.now()
 	candidates := make([]scheduler.Candidate, 0, len(accounts))
-	var eligible, confirmed bool
+	var eligible, confirmed, imageRejected bool
 	var catalogErr error
 	for _, account := range accounts {
+		if !scope.Allows(account) {
+			continue
+		}
+		if _, excluded := exclude[account.ID]; excluded {
+			continue
+		}
 		state := states[account.ID]
 		status := EffectiveStatus(account, state, now)
 		if status == "Invalid" || status == "Disabled" || (status == "Expired" && account.RefreshToken == "") || (status == "Exhausted" && state.ReadyAt == 0) {
+			continue
+		}
+		if g.isModelBlocked(account.ID, model, now) {
+			eligible = true
+			confirmed = true
 			continue
 		}
 		eligible = true
@@ -37,8 +50,15 @@ func (g *Gateway) selectAccount(ctx context.Context, request *http.Request, keyI
 		if state.ReadyAt > now.Unix() {
 			ready = time.Unix(state.ReadyAt, 0)
 			// 保留冷却时间；不在受限期间预探测模型目录。
-			if cached, ok := g.cachedModels(account); ok && !hasModel(cached.models, model) {
-				continue
+			if cached, ok := g.cachedModels(account); ok {
+				meta, found := findModel(cached.models, model)
+				if !found {
+					continue
+				}
+				if requireImages && meta.SupportsImages != nil && !*meta.SupportsImages {
+					imageRejected = true
+					continue
+				}
 			}
 		} else {
 			models, _, err := g.accountModels(ctx, account, false)
@@ -47,39 +67,58 @@ func (g *Gateway) selectAccount(ctx context.Context, request *http.Request, keyI
 				continue
 			}
 			confirmed = true
-			if !hasModel(models, model) {
+			meta, found := findModel(models, model)
+			if !found {
+				continue
+			}
+			if requireImages && meta.SupportsImages != nil && !*meta.SupportsImages {
+				imageRejected = true
 				continue
 			}
 		}
-		candidates = append(candidates, scheduler.Candidate{ID: account.ID, ReadyAt: ready})
+		candidates = append(candidates, scheduler.Candidate{
+			ID:             account.ID,
+			ReadyAt:        ready,
+			Exhausted:      status == "Exhausted",
+			QuotaRemaining: state.QuotaRemaining,
+			QuotaResetAt:   state.QuotaResetAt,
+		})
 	}
 	if len(candidates) == 0 {
+		if imageRejected {
+			return credential.Credential{}, nil, 0, errNoImageSupport
+		}
 		if eligible && !confirmed && catalogErr != nil {
-			return credential.Credential{}, nil, mapProviderError(catalogErr)
+			return credential.Credential{}, nil, 0, mapProviderError(catalogErr)
 		}
 		if confirmed {
-			return credential.Credential{}, nil, errNoModel
+			return credential.Credential{}, nil, 0, errNoModel
 		}
-		return credential.Credential{}, nil, errNoAccount
+		return credential.Credential{}, nil, 0, errNoAccount
 	}
 	key := sessionKey(request, keyID)
-	id, release, retryAt, err := g.scheduler.Acquire(time.Now(), candidates, key, scheduler.Limits{Strategy: settings.Strategy, Global: settings.GlobalConcurrency, Account: settings.AccountConcurrency})
+	id, release, retryAt, err := g.scheduler.Acquire(now, candidates, key, scheduler.Limits{
+		Strategy:   settings.Strategy,
+		StickyMode: settings.StickyMode,
+		Global:     settings.GlobalConcurrency,
+		Account:    settings.AccountConcurrency,
+	})
 	if errors.Is(err, scheduler.ErrCapacity) {
-		return credential.Credential{}, nil, &APIError{Status: 429, Type: "rate_limit_error", Code: "concurrency_limit", Message: "gateway concurrency limit reached"}
+		return credential.Credential{}, nil, len(candidates), &APIError{Status: 429, Type: "rate_limit_error", Code: "concurrency_limit", Message: "gateway concurrency limit reached"}
 	}
 	if errors.Is(err, scheduler.ErrCooling) {
-		return credential.Credential{}, nil, coolingError(retryAt)
+		return credential.Credential{}, nil, len(candidates), coolingError(retryAt, now)
 	}
 	if err != nil {
-		return credential.Credential{}, nil, errNoAccount
+		return credential.Credential{}, nil, len(candidates), errNoAccount
 	}
-	// 目录读取可能刷新了凭据，或管理端刚禁用了账号。发送前复核当前记录。
+	// 目录读取可能刷新了凭据，或管理端刚禁用了账号。发送前从内存快照复核当前记录。
 	account, err := g.Store.GetAccount(id)
 	if err != nil || !account.Enabled {
 		release()
-		return credential.Credential{}, nil, errNoAccount
+		return credential.Credential{}, nil, len(candidates), errNoAccount
 	}
-	return account, release, nil
+	return account, release, len(candidates), nil
 }
 
 func clientSessionSeed(request *http.Request) (string, *APIError) {

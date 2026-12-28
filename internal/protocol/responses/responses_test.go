@@ -3,6 +3,7 @@ package responses
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/onprs/workbuddy-free/internal/protocol"
@@ -229,5 +230,133 @@ func TestStreamFailDoesNotInventUsage(t *testing.T) {
 	}
 	if err := stream.Push(protocol.Chunk{}); err == nil {
 		t.Fatal("push after terminal stream should fail")
+	}
+}
+
+func TestCompatModeReasoningOutputAndForcedToolChoice(t *testing.T) {
+	codexBody := []byte(`{
+		"model": "gpt-5",
+		"temperature": 0.3,
+		"top_p": 0.9,
+		"metadata": {"app": "codex-cli"},
+		"user": "u1",
+		"service_tier": "default",
+		"prompt_cache_key": "k-1",
+		"background": false,
+		"include": ["reasoning.encrypted_content"],
+		"text": {"verbosity": "medium", "format": {"type": "text"}},
+		"reasoning": {"effort": "xhigh", "summary": "auto"},
+		"input": [
+			{"type": "message", "role": "user", "content": "hi"},
+			{"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "prev"}]},
+			{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]}
+		],
+		"tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+		"tool_choice": {"type": "function", "name": "lookup"}
+	}`)
+	if _, _, err := Parse(codexBody); err == nil {
+		t.Fatal("strict Responses Parse should reject compat fields")
+	}
+	got, _, err := ParseWithOptions(codexBody, Options{CompatMode: true, DowngradeForcedToolChoice: true})
+	if err != nil {
+		t.Fatalf("compat Responses ParseWithOptions failed: %v", err)
+	}
+	var translated map[string]any
+	if err := json.Unmarshal(got, &translated); err != nil {
+		t.Fatal(err)
+	}
+	if translated["temperature"] != 0.3 || translated["top_p"] != 0.9 || translated["reasoning_effort"] != "max" || translated["tool_choice"] != "required" {
+		t.Fatalf("unexpected compat translation: %s", got)
+	}
+
+	// 语义破坏项在兼容模式下仍拒绝
+	for _, bad := range []string{
+		`{"model":"m","input":"hi","store":true}`,
+		`{"model":"m","input":"hi","background":true}`,
+		`{"model":"m","input":"hi","previous_response_id":"resp_prev"}`,
+		`{"model":"m","input":"hi","text":{"format":{"type":"json_schema"}}}`,
+		`{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"x"}]}]}`,
+		`{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_id":"f1"}]}]}`,
+	} {
+		if _, _, err := ParseWithOptions([]byte(bad), Options{CompatMode: true}); err == nil {
+			t.Fatalf("compat mode accepted unsupported semantic feature: %s", bad)
+		}
+	}
+
+	// 合法 input_image（base64 与 HTTPS URL）正确转译为 image_url
+	imgReq := []byte(`{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"what color?"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo=","detail":"low"},{"type":"input_image","image_url":"https://example.com/a.png"}]}]}`)
+	imgChat, _, err := Parse(imgReq)
+	if err != nil {
+		t.Fatalf("valid Responses input_image rejected: %v", err)
+	}
+	if !contains(string(imgChat), `"type":"image_url"`) || !contains(string(imgChat), `"data:image/png;base64,iVBORw0KGgo="`) || !contains(string(imgChat), `"detail":"low"`) || !contains(string(imgChat), `"https://example.com/a.png"`) {
+		t.Fatalf("unexpected Responses image translation: %s", imgChat)
+	}
+
+	// 非流式 reasoning item 透传
+	var comp protocol.Completion
+	comp.Model = "m"
+	comp.Choices = append(comp.Choices, struct {
+		Message      protocol.Message `json:"message"`
+		FinishReason string           `json:"finish_reason"`
+	}{Message: protocol.Message{Reasoning: "thinking text", Content: "final answer"}, FinishReason: "stop"})
+	rawResp, err := CompleteWithOptions(comp, "resp_r", Options{IncludeReasoning: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(rawResp)
+	var out struct {
+		Output []map[string]any `json:"output"`
+	}
+	_ = json.Unmarshal(encoded, &out)
+	if len(out.Output) != 2 || out.Output[0]["type"] != "reasoning" || out.Output[1]["type"] != "message" {
+		t.Fatalf("expected reasoning item before message: %s", encoded)
+	}
+
+	// 流式 reasoning summary 事件序列
+	var events []string
+	st := NewStreamWithOptions("resp_sr", "m", 1, func(name string, payload any) error {
+		events = append(events, name)
+		return nil
+	}, Options{IncludeReasoning: true})
+	var c1, c2 protocol.Chunk
+	_ = json.Unmarshal([]byte(`{"choices":[{"index":0,"delta":{"reasoning_content":"thought"}}]}`), &c1)
+	_ = json.Unmarshal([]byte(`{"choices":[{"index":0,"delta":{"content":"ans"},"finish_reason":"stop"}]}`), &c2)
+	if err := st.Push(c1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Push(c2); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"response.created", "response.in_progress",
+		"response.output_item.added", "response.reasoning_summary_part.added", "response.reasoning_summary_text.delta",
+		"response.reasoning_summary_text.done", "response.reasoning_summary_part.done", "response.output_item.done",
+		"response.output_item.added", "response.content_part.added", "response.output_text.delta",
+		"response.output_text.done", "response.content_part.done", "response.output_item.done",
+		"response.completed",
+	}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("reasoning stream events = %v, want %v", events, want)
+	}
+}
+
+func TestCompleteEmitsRefusalWhenContentEmpty(t *testing.T) {
+	var comp protocol.Completion
+	comp.Model = "m"
+	comp.Choices = append(comp.Choices, struct {
+		Message      protocol.Message `json:"message"`
+		FinishReason string           `json:"finish_reason"`
+	}{Message: protocol.Message{Refusal: "cannot comply"}, FinishReason: "stop"})
+	raw, err := Complete(comp, "resp_refuse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(raw)
+	if !strings.Contains(string(encoded), `"type":"refusal"`) || !strings.Contains(string(encoded), `"cannot comply"`) {
+		t.Fatalf("expected refusal content block, got %s", encoded)
 	}
 }

@@ -700,3 +700,32 @@ func TestOAuthStageConfirmAndCancelLifecycle(t *testing.T) {
 		t.Fatal("completed session remained peekable")
 	}
 }
+
+func TestParseModelsCapabilitiesAndNormalizeImageAndForcedToolChoice(t *testing.T) {
+	raw := []byte(`{"code":0,"data":{"models":[
+		{"id":"vision-ok","supportsImages":true,"disabledMultimodal":false,"supportsReasoning":true,"supportsToolCall":true},
+		{"id":"disabled-mm","supportsImages":true,"disabledMultimodal":true,"supportsReasoning":false,"supportsToolCall":true}
+	]}}`)
+	models, err := parseModels(raw)
+	if err != nil || len(models) != 2 {
+		t.Fatalf("parseModels = %#v err=%v", models, err)
+	}
+	if models[0].SupportsImages == nil || !*models[0].SupportsImages || models[0].SupportsReasoning == nil || !*models[0].SupportsReasoning {
+		t.Fatalf("vision-ok capabilities = %#v", models[0])
+	}
+	if models[1].SupportsImages == nil || *models[1].SupportsImages {
+		t.Fatalf("disabledMultimodal=true should yield supports_images=false: %#v", models[1])
+	}
+
+	reqBody := []byte(`{"model":"vision-ok","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":"data:image/png;base64,iVBORw0KGgo="}]}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"tool_choice":{"type":"function","function":{"name":"f"}}}`)
+	if _, err := prepareChatRequestBodyWithOptions(reqBody, 0, false); err == nil {
+		t.Fatal("strict forced tool_choice should fail")
+	}
+	prepared, err := prepareChatRequestBodyWithOptions(reqBody, 0, true)
+	if err != nil {
+		t.Fatalf("downgraded prepare failed: %v", err)
+	}
+	if !strings.Contains(string(prepared), `"tool_choice":"required"`) || !strings.Contains(string(prepared), `"image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}`) {
+		t.Fatalf("unexpected prepared body: %s", prepared)
+	}
+}

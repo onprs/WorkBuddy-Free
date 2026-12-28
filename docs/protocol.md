@@ -4,11 +4,11 @@
 
 | 下游入口 | 当前行为 | 限制说明 |
 |---|---|---|
-| `GET /health` | 管理端健康与版本状态（含 `account_count`） | 位于管理端监听端口，无需模型 API Key |
-| `GET /v1/models` | 合并可用账号的真实模型目录，应用禁用规则与别名 | 无缓存且所有账号获取失败时返回 502/503 |
-| `POST /v1/chat/completions` | OpenAI Chat JSON、SSE 逐帧转发、非流聚合、并行 Tool Calling 与真实 usage | 拒绝非文本多模态及对象形式强制 `tool_choice` |
-| `POST /v1/responses` | 文本输入与指令、function tools、上下文工具回传及 Responses SSE | 拒绝非文本块、`store=true`、`background`、`previous_response_id` 等特性 |
-| `POST /v1/messages` | Anthropic 文本消息、Tool Use / Result 与 Anthropic SSE | 拒绝 `anthropic-beta`、带 `signature` 的 thinking 块、`cache_control` 及非文本块 |
+| `GET /health` | 管理端健康、版本与运行摘要（含各状态账号计数、`in_flight`、`log_dropped`） | 位于管理端监听端口，无需模型 API Key；另有鉴权版 `GET /admin/api/metrics` |
+| `GET /v1/models` | 按 API Key 隔离范围合并可用账号的真实模型目录、能力元数据，应用禁用规则、下线模型过滤与别名 | 无缓存且所有账号获取失败时返回 502/503 |
+| `POST /v1/chat/completions` | OpenAI Chat JSON、图片（`image_url` base64 / HTTP(S)）、SSE 逐帧转发、非流聚合、并行 Tool Calling、首响应前跨号重试与真实 usage | 拒绝音频/文件等非图片多模态；对象形式强制 `tool_choice` 默认拒返 400（可配降级为 `"required"`） |
+| `POST /v1/responses` | 文本与 `input_image` 输入、指令、function tools、工具回传及 Responses SSE；可选兼容模式与 `reasoning` 输出 | 拒绝音频/文件、`store=true`、`background=true`、`previous_response_id` 等语义破坏特性 |
+| `POST /v1/messages` | Anthropic 文本与 `image` 输入、Tool Use / Result 与 Anthropic SSE；可选兼容模式与无签名 `thinking` 映射 | 兼容模式下忽略非关键 `anthropic-beta` / `cache_control` / `metadata`，仍拒绝 `computer-use` / `document` 等不支持能力 |
 | `POST /v1/messages/count_tokens` | 返回 `501` | 上游缺少对应计费/计数端点，不估算 token |
 
 模型 API 端点（`/v1/*`）要求 `Authorization: Bearer` 或 `x-api-key` 鉴权。管理端点与模型 API 端口独立配置。
@@ -78,8 +78,9 @@
 - 上游业务码映射（同时兼容数字与字符串编码）：
   - `400/11128` → `502 upstream_channel_verification`
   - `400/11115` → `400 context_length_exceeded`
-  - `400/11158` → `400 upstream_model_not_in_plan`
-  - `400/11166` → `400 upstream_model_offline`
+  - `400/11135` → `400 invalid_image_data`
+  - `400/11158` → `400 upstream_model_not_in_plan`（写入 `(account_id, model)` 负缓存并当次跨号重试）
+  - `400/11166` → `400 upstream_model_offline`（写入 `(account_id, model)` 负缓存并当次跨号重试；全池报 11166 时 `/v1/models` 自动过滤）
   - `403/11140` → `502 upstream_account_restricted`（标记账号状态为 `Invalid`）
   - 其余 `401`/`403` → `502 upstream_unauthorized`；`402` → `429 upstream_quota_exhausted`；`429` → `429 upstream_rate_limited`；`503` → `503 upstream_unavailable`（保留 `Retry-After` 响应头）。
 
@@ -87,4 +88,5 @@
 
 - **中国区实测（2026-12-27 至 2026-12-28）**：完成真实 OAuth 授权、`/v1/models` 目录读取（20 个模型）、`qwen4-max` 非流式与 SSE 对话（真实 usage `27/12/39`，9 个 data 帧与单个 `[DONE]`）、`tool_choice:"required"` 工具调用及工具结果多轮回传。实测发现强制函数对象 `tool_choice` 返回上游 `11101`，`hy4std` 在 `max_tokens=16` 下以 `length` 结束且正文为空。2026-12-28 完成个人账号每日签到实测：`POST /billing/meter/checkin-activity-status` 与 `POST /v2/billing/meter/daily-checkin` 均返回 HTTP 200（`+100` 积分，`TotalCredits` 从 `599.75` 增至 `699.75`），重复签到返回 HTTP `400/10001`（`"今天已签到，请明天再来"`）。
 - **国际区实测（2026-12-28）**：完成真实 OAuth 授权与 `/v1/models` 目录读取（32 个模型）。规范化首条 `system` 消息、修正 CLI 请求头及可选字段后，在无 `X-Device-Token` 环境下复测 `deepseek-v4.1-flash`、`auto`、`qwen4-max`、`glm-5.3` 非流式与 `deepseek-v4.1-flash` SSE 均返回 HTTP 200；全量探测 32 个目录模型未触发 `11128`（17 个 HTTP 200、12 个返回 `11158` 套餐限制、3 个返回 `11166` 模型已于 2026-12-03 下线）。同日完成国际区个人账号额度与签到实测：核实 `get-user-resource-summary` 同时出现 `"credit"` 与 `"credits"` 单位并已归一化兼容，`POST /v2/billing/meter/daily-checkin` 实测到账 `+25` 积分（`TotalCredits` 从 `349.83` 增至 `374.83`，并经 `/v2/billing/meter/get-user-resource` 读取最早到期时间 `2026-12-31 23:59:59`），重复签到返回 HTTP `400/10001`。
+- **双区域多模态识图实测（2026-12-29）**：在国际区（`www.workbuddy.ai`）与中国区（`copilot.tencent.com`）均完成 `/v3/config` 能力字段解析与真实图片对照实测。两地目录均原生返回 `supportsImages`、`disabledMultimodal`、`supportsReasoning`、`supportsToolCall`；`deepseek-v4.1-flash`、`qwen4-max`、`glm-5.3`（及国际区 `auto`）对 PNG / JPEG / GIF base64、单消息多图 + `detail` 参数及公网 HTTPS PNG URL 均返回 HTTP 200 并准确识别纯红/纯蓝测试图与 GitHub Octocat 图标。两地对字符串简写 `image_url` 及 `input_audio` 均返回 `400/11101`，对损坏或不支持图片格式返回 `400/11135`。
 - **待补充验证**：测试环境尚未获得真实桌面端 `X-Device-Token`，携带该请求头的国际区线上分支目前由单元测试与双区域 TLS Mock 覆盖（同时涵盖 SSE 粘帧、损坏帧、请求取消与并发刷新等异常场景），需在持有真实桌面端令牌的环境中进一步验证强制令牌渠道表现，以及更多模型跨区域兼容性。

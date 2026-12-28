@@ -253,3 +253,136 @@ func TestAdminSettingsValidationAndLogFilter(t *testing.T) {
 		t.Fatalf("unexpected logFilter account ids: %q / %q", f1.AccountID, f2.AccountID)
 	}
 }
+
+func TestAdminDashboardPartialQuotaCoverageAndRecentFailedLogs(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "dash.db"), bytes.Repeat([]byte{5}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+
+	// A 有额度，B 未同步额度，C 额度为 0（SaveQuota 应自动置 Exhausted）
+	for _, id := range []string{"cn:a", "cn:b", "cn:c"} {
+		if err := db.SaveAccount(credential.Credential{ID: id, Region: "cn", UID: id, AccessToken: "tok-" + id, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q120, q0 := 120.0, 0.0
+	if err := db.SaveQuota(ctx, store.AccountState{AccountID: "cn:a", Plan: "free", QuotaRemaining: &q120, QuotaUnit: "credits"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveQuota(ctx, store.AccountState{AccountID: "cn:c", Plan: "free", QuotaRemaining: &q0, QuotaUnit: "credits"}); err != nil {
+		t.Fatal(err)
+	}
+
+	dayStart := gate.StartOfCheckinDay(time.Now())
+	ttft100, ttft300 := int64(100), int64(300)
+	logs := make([]store.RequestLog, 0, 130)
+	for i := range 120 {
+		var ttft *int64
+		if i == 0 {
+			ttft = &ttft100
+		} else if i == 1 {
+			ttft = &ttft300
+		}
+		logs = append(logs, store.RequestLog{
+			RequestID: fmt.Sprintf("ok-%d", i), AccountID: "cn:a", Model: "m1", Result: "success",
+			StartedAt: dayStart.Add(time.Duration(i) * time.Millisecond), Status: 200, TTFTMS: ttft,
+		})
+	}
+	for i := range 6 {
+		status, result := 502, "upstream_error"
+		if i == 5 {
+			status, result = 200, "stream_error"
+		}
+		logs = append(logs, store.RequestLog{
+			RequestID: fmt.Sprintf("err-%d", i), AccountID: "cn:a", Model: "m1", Result: result,
+			StartedAt: dayStart.Add(time.Duration(200+i) * time.Millisecond), Status: status,
+		})
+	}
+	if err := db.InsertRequestLogs(ctx, logs); err != nil {
+		t.Fatal(err)
+	}
+
+	gw := gate.New(db, provider.New(time.Second), nil)
+	server := &Server{Store: db, Gateway: gw, Provider: gw.Provider}
+	rec := httptest.NewRecorder()
+	server.adminRoute(rec, httptest.NewRequest(http.MethodGet, "/admin/api/dashboard", nil))
+	if rec.Code != 200 {
+		t.Fatalf("dashboard status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		AccountsAvailable    int                `json:"accounts_available"`
+		AccountsTotal        int                `json:"accounts_total"`
+		QuotaCoveredAccounts int                `json:"quota_covered_accounts"`
+		QuotaRemaining       *float64           `json:"quota_remaining"`
+		QuotaUnit            string             `json:"quota_unit"`
+		AverageTTFTMS        *float64           `json:"average_ttft_ms"`
+		Errors               []store.RequestLog `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.AccountsTotal != 3 || body.AccountsAvailable != 2 || body.QuotaCoveredAccounts != 1 {
+		t.Fatalf("unexpected account/quota counts: %+v", body)
+	}
+	if body.QuotaRemaining == nil || *body.QuotaRemaining != 120 || body.QuotaUnit != "credits" {
+		t.Fatalf("partial quota should still aggregate: %+v", body)
+	}
+	if body.AverageTTFTMS == nil || *body.AverageTTFTMS != 200 {
+		t.Fatalf("expected average_ttft_ms=200, got %+v", body.AverageTTFTMS)
+	}
+	if len(body.Errors) != 5 || body.Errors[0].RequestID != "err-5" || body.Errors[4].RequestID != "err-1" {
+		t.Fatalf("unexpected recent failed logs: %#v", body.Errors)
+	}
+}
+
+func TestAdminErrorResponsesAndProxyInUseStatus(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "admin_err.db"), make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	gw := gate.New(db, provider.New(time.Second), nil)
+	server := &Server{Store: db, Gateway: gw, Provider: gw.Provider}
+
+	// 1. decodeJSON 失败必须返回 400 JSON 错误而非 200 空体
+	badReq := httptest.NewRequest(http.MethodPost, "/admin/api/keys", strings.NewReader(`{"unknown":1}`))
+	badRec := httptest.NewRecorder()
+	server.adminRoute(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), `"invalid_request"`) {
+		t.Fatalf("expected 400 invalid_request, got status=%d body=%s", badRec.Code, badRec.Body.String())
+	}
+
+	// 2. PATCH /admin/api/settings 遇到未知字段应返回 400
+	unknownSettingReq := httptest.NewRequest(http.MethodPatch, "/admin/api/settings", strings.NewReader(`{"nonexistent_flag":true}`))
+	unknownSettingRec := httptest.NewRecorder()
+	server.adminRoute(unknownSettingRec, unknownSettingReq)
+	if unknownSettingRec.Code != http.StatusBadRequest || !strings.Contains(unknownSettingRec.Body.String(), `"invalid_settings"`) {
+		t.Fatalf("expected 400 invalid_settings, got status=%d body=%s", unknownSettingRec.Code, unknownSettingRec.Body.String())
+	}
+
+	// 3. 删除正在被全局设置使用的代理应返回 409 proxy_in_use
+	name, addr := "node-1", "socks5h://127.0.0.1:1080"
+	px, err := db.SaveProxy(t.Context(), "", &name, &addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.ChangeSettings(t.Context(), func(s *store.Settings) { s.GlobalProxyID = px.ID }); err != nil {
+		t.Fatal(err)
+	}
+	delReq := httptest.NewRequest(http.MethodDelete, "/admin/api/proxies/"+px.ID, nil)
+	delRec := httptest.NewRecorder()
+	server.adminRoute(delRec, delReq)
+	if delRec.Code != http.StatusConflict || !strings.Contains(delRec.Body.String(), `"proxy_in_use"`) {
+		t.Fatalf("expected 409 proxy_in_use, got status=%d body=%s", delRec.Code, delRec.Body.String())
+	}
+
+	// 4. 非 GET 请求 dashboard/logs 应返回 405
+	postDash := httptest.NewRecorder()
+	server.adminRoute(postDash, httptest.NewRequest(http.MethodPost, "/admin/api/dashboard", nil))
+	if postDash.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /admin/api/dashboard status=%d, want 405", postDash.Code)
+	}
+}

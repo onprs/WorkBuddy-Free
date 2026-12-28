@@ -76,4 +76,80 @@ func TestSettingsCheckinValidation(t *testing.T) {
 	if err := bad2.Validate(); err == nil {
 		t.Fatal("expected bad clock format to fail")
 	}
+	for _, strategy := range []string{"round_robin", "least_connections", "expiry_first", "quota_weighted"} {
+		s := def
+		s.Strategy = strategy
+		if err := s.Validate(); err != nil {
+			t.Fatalf("valid strategy %q rejected: %v", strategy, err)
+		}
+	}
+	badStrat := def
+	badStrat.Strategy = "unknown"
+	if err := badStrat.Validate(); err == nil {
+		t.Fatal("expected invalid strategy to fail")
+	}
+	for _, mode := range []string{"failover", "strict"} {
+		s := def
+		s.StickyMode = mode
+		if err := s.Validate(); err != nil {
+			t.Fatalf("valid sticky mode %q rejected: %v", mode, err)
+		}
+	}
+	badSticky := def
+	badSticky.StickyMode = "random"
+	if err := badSticky.Validate(); err == nil {
+		t.Fatal("expected invalid sticky mode to fail")
+	}
+}
+
+func TestSaveQuotaMarksExhaustedOnZeroAndPreservesInvalid(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "quota_exhaust.db"), bytes.Repeat([]byte{6}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := t.Context()
+
+	active := credential.Credential{ID: "cn:q-active", Region: "cn", UID: "q-active", AccessToken: "tok1", Enabled: true}
+	invalid := credential.Credential{ID: "cn:q-invalid", Region: "cn", UID: "q-invalid", AccessToken: "tok2", Enabled: true}
+	if err := s.SaveAccount(active); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveAccount(invalid); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAccountHealth(ctx, invalid.ID, "Invalid", "upstream_unauthorized", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	zero := 0.0
+	if err := s.SaveQuota(ctx, AccountState{AccountID: active.ID, Plan: "free", QuotaRemaining: &zero, QuotaUnit: "credits"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveQuota(ctx, AccountState{AccountID: invalid.ID, Plan: "free", QuotaRemaining: &zero, QuotaUnit: "credits"}); err != nil {
+		t.Fatal(err)
+	}
+
+	states, err := s.AccountStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if states[active.ID].Status != "Exhausted" || states[active.ID].LastError != "upstream_quota_exhausted" || states[active.ID].ReadyAt != 0 {
+		t.Fatalf("active account with 0 quota = %+v, want Exhausted", states[active.ID])
+	}
+	if states[invalid.ID].Status != "Invalid" {
+		t.Fatalf("invalid account was overwritten by SaveQuota: %+v", states[invalid.ID])
+	}
+
+	positive := 50.0
+	if err := s.SaveQuota(ctx, AccountState{AccountID: active.ID, Plan: "free", QuotaRemaining: &positive, QuotaUnit: "credits"}); err != nil {
+		t.Fatal(err)
+	}
+	states, err = s.AccountStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if states[active.ID].Status != "Active" || states[active.ID].LastError != "" {
+		t.Fatalf("recovered account = %+v, want Active", states[active.ID])
+	}
 }

@@ -9,17 +9,21 @@ import (
 
 	"github.com/onprs/workbuddy-free/internal/credential"
 	"github.com/onprs/workbuddy-free/internal/provider"
+	"github.com/onprs/workbuddy-free/internal/store"
 )
 
 type ModelView struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name,omitempty"`
-	AccountCount    int      `json:"account_count"`
-	Regions         []string `json:"regions"`
-	MaxInputTokens  int64    `json:"max_input_tokens,omitempty"`
-	MaxOutputTokens int64    `json:"max_output_tokens,omitempty"`
-	Enabled         bool     `json:"enabled"`
-	Alias           string   `json:"alias,omitempty"`
+	ID               string   `json:"id"`
+	Name             string   `json:"name,omitempty"`
+	AccountCount     int      `json:"account_count"`
+	Regions          []string `json:"regions"`
+	MaxInputTokens   int64    `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens  int64    `json:"max_output_tokens,omitempty"`
+	SupportsImages   *bool    `json:"supports_images,omitempty"`
+	Reasoning        *bool    `json:"reasoning,omitempty"`
+	SupportsToolCall *bool    `json:"supports_tool_call,omitempty"`
+	Enabled          bool     `json:"enabled"`
+	Alias            string   `json:"alias,omitempty"`
 }
 
 type CatalogFailure struct {
@@ -41,17 +45,87 @@ type catalogFlight struct {
 	err    error
 }
 
+const (
+	modelNegTTL      = 12 * time.Hour
+	maxModelNegCache = 8192
+)
+
+type modelNegKey struct {
+	accountID string
+	modelID   string
+}
+
+type modelNegEntry struct {
+	code    int
+	expires time.Time
+}
+
+func (g *Gateway) markModelUnavailable(accountID, modelID string, code int) {
+	if accountID == "" || modelID == "" {
+		return
+	}
+	now := g.now()
+	g.negMu.Lock()
+	defer g.negMu.Unlock()
+	if g.modelNegCache == nil {
+		g.modelNegCache = make(map[modelNegKey]modelNegEntry)
+	}
+	if len(g.modelNegCache) >= maxModelNegCache {
+		for k, v := range g.modelNegCache {
+			if !now.Before(v.expires) {
+				delete(g.modelNegCache, k)
+			}
+		}
+		if len(g.modelNegCache) >= maxModelNegCache {
+			clear(g.modelNegCache)
+		}
+	}
+	g.modelNegCache[modelNegKey{accountID: accountID, modelID: modelID}] = modelNegEntry{
+		code:    code,
+		expires: now.Add(modelNegTTL),
+	}
+}
+
+func (g *Gateway) modelNegCode(accountID, modelID string, now time.Time) (int, bool) {
+	g.negMu.RLock()
+	entry, ok := g.modelNegCache[modelNegKey{accountID: accountID, modelID: modelID}]
+	g.negMu.RUnlock()
+	if !ok || !now.Before(entry.expires) {
+		return 0, false
+	}
+	return entry.code, true
+}
+
+func (g *Gateway) isModelBlocked(accountID, modelID string, now time.Time) bool {
+	_, blocked := g.modelNegCode(accountID, modelID, now)
+	return blocked
+}
+
+func (g *Gateway) clearAccountModelBlocks(accountID string) {
+	if accountID == "" {
+		return
+	}
+	g.negMu.Lock()
+	for k := range g.modelNegCache {
+		if k.accountID == accountID {
+			delete(g.modelNegCache, k)
+		}
+	}
+	g.negMu.Unlock()
+}
+
 func (g *Gateway) cachedModels(account credential.Credential) (catalogCache, bool) {
 	g.catalogMu.Lock()
 	defer g.catalogMu.Unlock()
 	cached, ok := g.catalog[account.ID]
-	return cached, ok && cached.token == sha256.Sum256([]byte(account.AccessToken)) && time.Now().Before(cached.staleUntil)
+	return cached, ok && cached.token == sha256.Sum256([]byte(account.AccessToken)) && g.now().Before(cached.staleUntil)
 }
 
 func (g *Gateway) InvalidateCatalog(id string) {
 	g.catalogMu.Lock()
 	delete(g.catalog, id)
 	g.catalogMu.Unlock()
+	g.clearAccountModelBlocks(id)
 }
 
 func (g *Gateway) accountModels(ctx context.Context, account credential.Credential, force bool) ([]provider.Model, bool, error) {
@@ -59,7 +133,7 @@ func (g *Gateway) accountModels(ctx context.Context, account credential.Credenti
 		return nil, false, err
 	}
 	cached, exists := g.cachedModels(account)
-	if exists && !force && time.Now().Before(cached.expires) {
+	if exists && !force && g.now().Before(cached.expires) {
 		return cached.models, false, nil
 	}
 	g.catalogMu.Lock()
@@ -118,20 +192,44 @@ func (g *Gateway) accountModels(ctx context.Context, account credential.Credenti
 		flight.err = err
 		return nil, false, err
 	}
+	now := g.now()
 	g.catalogMu.Lock()
-	g.catalog[account.ID] = catalogCache{models: models, token: sha256.Sum256([]byte(current.AccessToken)), expires: time.Now().Add(5 * time.Minute), staleUntil: time.Now().Add(time.Hour)}
+	g.catalog[account.ID] = catalogCache{models: models, token: sha256.Sum256([]byte(current.AccessToken)), expires: now.Add(5 * time.Minute), staleUntil: now.Add(time.Hour)}
 	g.catalogMu.Unlock()
+	if force {
+		g.clearAccountModelBlocks(account.ID)
+	}
 	flight.models = models
 	return models, false, nil
 }
 
-func hasModel(models []provider.Model, id string) bool {
+func findModel(models []provider.Model, id string) (provider.Model, bool) {
 	for _, model := range models {
 		if model.ID == id {
-			return true
+			return model, true
 		}
 	}
-	return false
+	return provider.Model{}, false
+}
+
+func hasModel(models []provider.Model, id string) bool {
+	_, ok := findModel(models, id)
+	return ok
+}
+
+func mergeBoolCapability(dst **bool, src *bool) {
+	if src == nil {
+		return
+	}
+	if *dst == nil {
+		v := *src
+		*dst = &v
+		return
+	}
+	if *src {
+		v := true
+		*dst = &v
+	}
 }
 
 func (g *Gateway) modelMaxOutputTokens(account credential.Credential, modelID string) int64 {
@@ -149,12 +247,26 @@ func (g *Gateway) modelMaxOutputTokens(account credential.Credential, modelID st
 
 // Catalog 按账号独立获取授权目录，仅合并真实返回的模型。
 func (g *Gateway) Catalog(ctx context.Context, force bool) ([]ModelView, bool, []CatalogFailure, error) {
-	accounts, states, err := g.Store.AccountSnapshot(ctx)
+	views, stale, failures, _, err := g.catalogSummary(ctx, force, store.APIKeyScope{})
+	return views, stale, failures, err
+}
+
+func (g *Gateway) catalogSummary(ctx context.Context, force bool, scope store.APIKeyScope) ([]ModelView, bool, []CatalogFailure, int, error) {
+	allAccounts, states, err := g.Store.AccountSnapshot(ctx)
 	if err != nil {
-		return nil, false, nil, errStore
+		return nil, false, nil, 0, errStore
+	}
+	accounts := allAccounts
+	if !scope.IsUnrestricted() {
+		accounts = make([]credential.Credential, 0, len(allAccounts))
+		for _, account := range allAccounts {
+			if scope.Allows(account) {
+				accounts = append(accounts, account)
+			}
+		}
 	}
 	if len(accounts) == 0 {
-		return []ModelView{}, false, []CatalogFailure{}, nil
+		return []ModelView{}, false, []CatalogFailure{}, 0, nil
 	}
 	type result struct {
 		account credential.Credential
@@ -162,12 +274,13 @@ func (g *Gateway) Catalog(ctx context.Context, force bool) ([]ModelView, bool, [
 		stale   bool
 		err     error
 	}
+	now := g.now()
 	results := make(chan result, len(accounts))
 	jobs := make(chan credential.Credential)
 	for range min(4, len(accounts)) {
 		go func() {
 			for account := range jobs {
-				status := EffectiveStatus(account, states[account.ID], time.Now())
+				status := EffectiveStatus(account, states[account.ID], now)
 				if status == "Invalid" || status == "Disabled" || status == "Exhausted" || status == "RateLimited" || status == "Error" {
 					if cached, ok := g.cachedModels(account); ok {
 						results <- result{account: account, models: cached.models, stale: true}
@@ -190,6 +303,7 @@ func (g *Gateway) Catalog(ctx context.Context, force bool) ([]ModelView, bool, [
 	merged := make(map[string]*ModelView)
 	failures := make([]CatalogFailure, 0)
 	stale := false
+	okAccounts := 0
 	for range accounts {
 		item := <-results
 		if item.err != nil {
@@ -199,13 +313,30 @@ func (g *Gateway) Catalog(ctx context.Context, force bool) ([]ModelView, bool, [
 			failures = append(failures, CatalogFailure{AccountID: item.account.ID, Code: mapProviderError(item.err).Code})
 			continue
 		}
+		okAccounts++
 		stale = stale || item.stale
 		for _, model := range item.models {
+			if g.isModelBlocked(item.account.ID, model.ID, now) {
+				continue
+			}
 			view := merged[model.ID]
 			if view == nil {
 				view = &ModelView{ID: model.ID, Name: model.Name, Enabled: true, Regions: []string{}, MaxInputTokens: model.MaxInputTokens, MaxOutputTokens: model.MaxOutputTokens}
 				merged[model.ID] = view
+			} else {
+				if view.Name == "" && model.Name != "" {
+					view.Name = model.Name
+				}
+				if model.MaxInputTokens > view.MaxInputTokens {
+					view.MaxInputTokens = model.MaxInputTokens
+				}
+				if model.MaxOutputTokens > view.MaxOutputTokens {
+					view.MaxOutputTokens = model.MaxOutputTokens
+				}
 			}
+			mergeBoolCapability(&view.SupportsImages, model.SupportsImages)
+			mergeBoolCapability(&view.Reasoning, model.SupportsReasoning)
+			mergeBoolCapability(&view.SupportsToolCall, model.SupportsToolCall)
 			view.AccountCount++
 			found := false
 			for _, region := range view.Regions {
@@ -227,15 +358,23 @@ func (g *Gateway) Catalog(ctx context.Context, force bool) ([]ModelView, bool, [
 		views = append(views, *view)
 	}
 	sort.Slice(views, func(i, j int) bool { return views[i].ID < views[j].ID })
-	return views, stale, failures, nil
+	return views, stale, failures, okAccounts, nil
 }
 
 func (g *Gateway) Models(ctx context.Context) ([]provider.Model, bool, error) {
-	views, stale, failures, err := g.Catalog(ctx, false)
+	return g.ModelsForKey(ctx, "")
+}
+
+func (g *Gateway) ModelsForKey(ctx context.Context, keyID string) ([]provider.Model, bool, error) {
+	scope := g.Store.APIKeyScope(keyID)
+	views, stale, failures, okAccounts, err := g.catalogSummary(ctx, false, scope)
 	if err != nil {
 		return nil, false, err
 	}
 	if len(views) == 0 {
+		if okAccounts > 0 {
+			return []provider.Model{}, stale, nil
+		}
 		if len(failures) > 0 {
 			return nil, false, &APIError{Status: 503, Type: "server_error", Code: "model_catalog_unavailable", Message: "model catalogs are unavailable"}
 		}
@@ -246,9 +385,25 @@ func (g *Gateway) Models(ctx context.Context) ([]provider.Model, bool, error) {
 		if !view.Enabled {
 			continue
 		}
-		models = append(models, provider.Model{ID: view.ID, Name: view.Name, MaxInputTokens: view.MaxInputTokens, MaxOutputTokens: view.MaxOutputTokens})
+		models = append(models, provider.Model{
+			ID:                view.ID,
+			Name:              view.Name,
+			MaxInputTokens:    view.MaxInputTokens,
+			MaxOutputTokens:   view.MaxOutputTokens,
+			SupportsImages:    view.SupportsImages,
+			SupportsReasoning: view.Reasoning,
+			SupportsToolCall:  view.SupportsToolCall,
+		})
 		if view.Alias != "" && view.Alias != view.ID {
-			models = append(models, provider.Model{ID: view.Alias, Name: view.Name, MaxInputTokens: view.MaxInputTokens, MaxOutputTokens: view.MaxOutputTokens})
+			models = append(models, provider.Model{
+				ID:                view.Alias,
+				Name:              view.Name,
+				MaxInputTokens:    view.MaxInputTokens,
+				MaxOutputTokens:   view.MaxOutputTokens,
+				SupportsImages:    view.SupportsImages,
+				SupportsReasoning: view.Reasoning,
+				SupportsToolCall:  view.SupportsToolCall,
+			})
 		}
 	}
 	return models, stale, nil

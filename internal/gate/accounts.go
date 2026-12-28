@@ -104,8 +104,9 @@ func (g *Gateway) checkMaintenance(ctx context.Context, account credential.Crede
 		return err
 	}
 	state := states[account.ID]
-	if state.ReadyAt > time.Now().Unix() {
-		return coolingError(time.Unix(state.ReadyAt, 0))
+	now := g.now()
+	if state.ReadyAt > now.Unix() {
+		return coolingError(time.Unix(state.ReadyAt, 0), now)
 	}
 	return nil
 }
@@ -118,7 +119,7 @@ func (g *Gateway) freshAccount(ctx context.Context, account credential.Credentia
 	if account.RefreshToken != "" {
 		margin = 60
 	}
-	if time.Now().Unix() < account.ExpiresAt-margin {
+	if g.now().Unix() < account.ExpiresAt-margin {
 		return account, nil
 	}
 	if account.RefreshToken == "" {
@@ -190,8 +191,14 @@ func (g *Gateway) observeFailure(ctx context.Context, account credential.Credent
 	}
 	var state, code string
 	var ready time.Time
-	now := time.Now()
+	now := g.now()
 	switch upstream.StatusCode {
+	case http.StatusBadRequest:
+		if upstream.Code != 11128 {
+			return
+		}
+		state, code = "Error", "upstream_channel_verification"
+		ready = retryDeadline(upstream.RetryAfter, now, time.Minute)
 	case http.StatusUnauthorized:
 		state, code = "Invalid", "upstream_unauthorized"
 	case http.StatusForbidden:
@@ -233,10 +240,10 @@ func retryDeadline(value string, now time.Time, fallback time.Duration) time.Tim
 	return now.Add(fallback)
 }
 
-func coolingError(ready time.Time) *APIError {
+func coolingError(ready, now time.Time) *APIError {
 	retry := ""
 	if !ready.IsZero() {
-		retry = strconv.FormatInt(max(1, ready.Unix()-time.Now().Unix()), 10)
+		retry = strconv.FormatInt(max(1, ready.Unix()-now.Unix()), 10)
 	}
 	return &APIError{Status: 429, Type: "rate_limit_error", Code: "account_cooling", Message: "eligible account is temporarily limited", RetryAfter: retry}
 }
