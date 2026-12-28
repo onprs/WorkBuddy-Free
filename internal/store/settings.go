@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -16,14 +17,39 @@ type Settings struct {
 	RefreshIntervalSeconds int    `json:"refresh_interval_seconds"`
 	LogRetentionDays       int    `json:"log_retention_days"`
 	GlobalProxyID          string `json:"global_proxy_id"`
+	AutoCheckinEnabled     bool   `json:"auto_checkin_enabled"`
+	CheckinWindowStart     string `json:"checkin_window_start"`
+	CheckinWindowEnd       string `json:"checkin_window_end"`
+	CheckinRetryEnd        string `json:"checkin_retry_end"`
+	AutoWelfareEnabled     bool   `json:"auto_welfare_enabled"`
+	AutoQuotaSyncEnabled   bool   `json:"auto_quota_sync_enabled"`
 }
 
 func DefaultSettings() Settings {
-	return Settings{Strategy: "round_robin", GlobalConcurrency: 32, AccountConcurrency: 4,
-		RequestTimeoutSeconds: 300, RefreshIntervalSeconds: 60, LogRetentionDays: 14}
+	return Settings{
+		Strategy: "round_robin", GlobalConcurrency: 32, AccountConcurrency: 4,
+		RequestTimeoutSeconds: 300, RefreshIntervalSeconds: 60, LogRetentionDays: 14,
+		AutoCheckinEnabled: true, CheckinWindowStart: "08:00", CheckinWindowEnd: "09:30", CheckinRetryEnd: "10:00",
+		AutoWelfareEnabled: false, AutoQuotaSyncEnabled: true,
+	}
+}
+
+func ParseClockMinute(value string) (int, error) {
+	var hour, minute int
+	value = strings.TrimSpace(value)
+	if len(value) != 5 || value[2] != ':' {
+		return 0, errors.New("时间格式须为 HH:MM")
+	}
+	if _, err := fmt.Sscanf(value, "%02d:%02d", &hour, &minute); err != nil || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+		return 0, errors.New("时间格式须为有效的 HH:MM")
+	}
+	return hour*60 + minute, nil
 }
 
 func (s Settings) Validate() error {
+	startMin, err1 := ParseClockMinute(s.CheckinWindowStart)
+	endMin, err2 := ParseClockMinute(s.CheckinWindowEnd)
+	retryMin, err3 := ParseClockMinute(s.CheckinRetryEnd)
 	switch {
 	case s.Strategy != "round_robin" && s.Strategy != "least_connections":
 		return errors.New("调度策略无效")
@@ -37,6 +63,10 @@ func (s Settings) Validate() error {
 		return errors.New("自动刷新周期须介于 15 和 86400 秒")
 	case s.LogRetentionDays < 1 || s.LogRetentionDays > 365:
 		return errors.New("日志保留期限须介于 1 和 365 天")
+	case err1 != nil || err2 != nil || err3 != nil:
+		return errors.New("签到时间窗口格式无效（须为 HH:MM）")
+	case startMin >= endMin || endMin > retryMin:
+		return errors.New("签到主窗口与重试截止时间须满足 开始 < 主窗结束 ≤ 重试截止")
 	}
 	return nil
 }

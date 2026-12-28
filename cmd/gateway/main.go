@@ -49,7 +49,7 @@ func run(logger *slog.Logger) error {
 	if err := gateway.LoadConfiguration(context.Background()); err != nil {
 		return fmt.Errorf("load gateway configuration: %w", err)
 	}
-	admin := adminauth.New(database, cfg.AdminKey, cfg.AdminSecureCookie)
+	admin := adminauth.NewWithOptions(database, cfg.AdminKey, cfg.AdminSecureCookie, cfg.AdminAuthEnabled)
 	recorder := stats.New(database, logger, func() int { return gateway.Settings().LogRetentionDays })
 	gateway.Record = recorder.Record
 	defer recorder.Close()
@@ -71,11 +71,14 @@ func run(logger *slog.Logger) error {
 		_ = apiListener.Close()
 		return fmt.Errorf("read account count: %w", err)
 	}
-	bootstrap := "环境变量 WG_ADMIN_KEY"
-	if cfg.AdminKeyFile != "" {
-		bootstrap = cfg.AdminKeyFile
+	bootstrap := "disabled"
+	if cfg.AdminAuthEnabled {
+		bootstrap = "环境变量 WG_ADMIN_KEY"
+		if cfg.AdminKeyFile != "" {
+			bootstrap = cfg.AdminKeyFile
+		}
 	}
-	logger.Info("gateway_started", "version", version, "management_api", "http://"+cfg.AdminAddr, "api_base_url", "http://"+cfg.APIAddr+"/v1", "data_dir", cfg.DataDir, "admin_initialization", bootstrap, "account_count", accountCount)
+	logger.Info("gateway_started", "version", version, "management_api", "http://"+cfg.AdminAddr, "api_base_url", "http://"+cfg.APIAddr+"/v1", "data_dir", cfg.DataDir, "admin_auth_required", cfg.AdminAuthEnabled, "admin_initialization", bootstrap, "account_count", accountCount)
 	maintenanceCtx, cancelMaintenance := context.WithCancel(context.Background())
 	go gateway.RunMaintenance(maintenanceCtx)
 	errorsChannel := make(chan error, 2)

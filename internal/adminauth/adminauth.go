@@ -31,6 +31,7 @@ type Service struct {
 	db              *store.Store
 	bootstrapHash   [32]byte
 	bootstrapSet    bool
+	authRequired    bool
 	secureCookie    bool
 	mu              sync.Mutex
 	sessions        map[[32]byte]time.Time
@@ -45,10 +46,21 @@ type attempt struct {
 }
 
 func New(db *store.Store, bootstrap string, secureCookie bool) *Service {
-	return &Service{db: db, bootstrapHash: sha256.Sum256([]byte(bootstrap)), bootstrapSet: bootstrap != "", secureCookie: secureCookie, sessions: make(map[[32]byte]time.Time), attempts: make(map[string]attempt), work: make(chan struct{}, 2)}
+	return NewWithOptions(db, bootstrap, secureCookie, true)
 }
 
-func (s *Service) Initialized(ctx context.Context) (bool, error) { return s.db.AdminInitialized(ctx) }
+func NewWithOptions(db *store.Store, bootstrap string, secureCookie, authRequired bool) *Service {
+	return &Service{db: db, bootstrapHash: sha256.Sum256([]byte(bootstrap)), bootstrapSet: bootstrap != "", authRequired: authRequired, secureCookie: secureCookie, sessions: make(map[[32]byte]time.Time), attempts: make(map[string]attempt), work: make(chan struct{}, 2)}
+}
+
+func (s *Service) AuthRequired() bool { return s.authRequired }
+
+func (s *Service) Initialized(ctx context.Context) (bool, error) {
+	if !s.authRequired {
+		return true, nil
+	}
+	return s.db.AdminInitialized(ctx)
+}
 
 func (s *Service) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,6 +68,10 @@ func (s *Service) Handler() http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if r.URL.Path != "/admin/session" && r.URL.Path != "/admin/session/setup" && r.URL.Path != "/admin/session/login" {
 			s.fail(w, http.StatusNotFound, "not_found")
+			return
+		}
+		if !s.authRequired && r.Method == http.MethodGet && r.URL.Path == "/admin/session" {
+			s.write(w, http.StatusOK, map[string]bool{"initialized": true, "authenticated": true, "auth_required": false})
 			return
 		}
 		switch r.Method {
@@ -69,7 +85,7 @@ func (s *Service) Handler() http.Handler {
 				s.fail(w, http.StatusInternalServerError, "unavailable")
 				return
 			}
-			s.write(w, http.StatusOK, map[string]bool{"initialized": initialized, "authenticated": s.Authorized(r)})
+			s.write(w, http.StatusOK, map[string]bool{"initialized": initialized, "authenticated": s.Authorized(r), "auth_required": s.authRequired})
 		case http.MethodDelete:
 			if !s.sameOrigin(r) {
 				s.fail(w, http.StatusForbidden, "forbidden")
@@ -179,6 +195,12 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request, ip, password str
 }
 
 func (s *Service) Authorized(r *http.Request) bool {
+	if !s.authRequired {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && !s.sameOrigin(r) {
+			return false
+		}
+		return true
+	}
 	c, err := r.Cookie(cookieName)
 	if err != nil || c.Value == "" {
 		return false

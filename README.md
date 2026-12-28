@@ -1,44 +1,74 @@
 # WorkBuddy API Gateway
 
-将已获授权的 WorkBuddy / CodeBuddy 多账号接入 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages 兼容客户端。提供中文管理后台、多账号调度、模型目录、账号状态、请求统计、API Key 和出站代理配置。
+将已授权的 WorkBuddy / CodeBuddy 多账号接入 OpenAI Chat Completions、OpenAI Responses 与 Anthropic Messages 兼容客户端，并提供中文 Web 管理后台。
 
-> 管理后台、账号调度、三种 API 协议适配、统计和容器均已实现。中国区真实 OAuth/Chat/SSE/tool 多轮已验收；国际区已完成真实 OAuth、模型目录、Chat 非流式与 SSE 验证，Chat 支持透传用户合法提供的原生桌面端 `X-Device-Token`。所有账号须由使用者本人合法授权。
+主要功能包括：
+
+- 浏览器 OAuth 登录授权（中国区 / 国际区）与多格式 JSON 凭据导入导出
+- 多账号管理、状态检测、自动刷新、每日签到、额度查询与耗尽自动恢复
+- 动态模型目录聚合、模型启用控制与别名映射
+- 轮询（Round Robin）与最少并发（Least Connections）调度、并发限制及会话粘性
+- API Key 管理、请求日志与统计概览、出站代理配置（直连 / HTTP(S) / SOCKS5 / SOCKS5h）
 
 ## Docker Compose 部署
 
-要求 Docker Engine 与 Docker Compose v2。在项目源码根目录运行：
+要求：已安装 Docker Engine 与 Docker Compose v2。
 
-```sh
-docker compose up -d --build
-```
+1. 克隆仓库并进入项目根目录，启动服务：
 
-默认数据保存在 Compose 命名卷 `workbuddy-data`；管理端和模型 API 只绑定到宿主机 `127.0.0.1`：
+   ```sh
+   docker compose up -d --build
+   ```
 
-- 管理后台：<http://127.0.0.1:8080>
-- API Base URL：`http://127.0.0.1:8081/v1`
-- 健康检查：<http://127.0.0.1:8080/health>
+2. 服务默认仅绑定宿主机回环地址 `127.0.0.1`，数据持久保存在命名卷 `workbuddy-data`：
 
-首次启动会在持久数据卷生成一次性管理员初始化令牌，初始化成功后只接受 Cookie 管理会话；它不用于管理 API 请求。读取令牌：
+   - 管理后台：<http://127.0.0.1:8080>
+   - 模型 API Base URL：`http://127.0.0.1:8081/v1`
+   - 健康检查：<http://127.0.0.1:8080/health>
 
-```sh
-docker compose exec workbuddy cat /data/admin.key
-```
+3. 本地回环访问默认无需设置管理员密码，打开管理后台即可直接使用。如通过 HTTPS 反向代理对外开放管理后台，请在项目根目录 `.env` 文件中启用登录保护与安全 Cookie 并重启容器：
 
-在管理后台用该令牌设置管理员密码。管理员密码保存在 SQLite 的 bcrypt hash 中，登录使用 HttpOnly、SameSite=Strict 会话 Cookie。初始化后，令牌不能再次初始化账号；容器数据卷不要公开共享。启用 TLS 反向代理后，在项目 `.env` 设置 `WG_ADMIN_COOKIE_SECURE=true`，随后重启服务。
+   ```env
+   WG_ADMIN_AUTH=true
+   WG_ADMIN_COOKIE_SECURE=true
+   ```
+
+   重启容器使配置生效：
+
+   ```sh
+   docker compose up -d
+   ```
+
+   随后查看首次启动生成的一次性初始化令牌，并在登录页设置管理员密码（12–72 字节）：
+
+   ```sh
+   docker compose exec workbuddy cat /data/admin.key
+   ```
 
 ## 账号管理
 
-管理后台可通过中国区/国际区 OAuth 授权，或导入 JSON 单账号、账号数组、常见 `{accounts:[...]}` 凭据包。OAuth 在用户浏览器完成，不会要求管理后台输入上游密码。导入提供预览、重复账号更新、逐条失败原因；凭据存入 SQLite 前使用独立 master key 做 AES-256-GCM 加密。
+打开管理后台后，可在 **账号管理** 页面通过以下方式添加账号：
 
-国际站部分渠道的 Chat 请求需要原生桌面端 `X-Device-Token`。网关不生成或伪造该令牌，仅在用户合法提供时透传：可用凭据 JSON 的 `device_token`/`deviceToken` 字段、环境变量 `WG_INTL_DEVICE_TOKEN`，或由外部程序定时刷新的 `WG_INTL_DEVICE_TOKEN_FILE`（单文件，或按账号 UID 命名的目录文件）。未配置时请求不携带该头，上游返回的业务码 `11128` 会以渠道校验错误呈现。
+- **OAuth 授权**：选择中国区（`cn`）或国际区（`intl`），支持中国区先退出网页当前账号再登录、复制链接至无痕窗口打开，并在授权后预览确认账号再写入或更新凭据。
+- **JSON 导入**：支持单账号对象、账号数组或 `{ "accounts": [...] }` 格式，支持导入前预览、重复账号凭据更新与逐条状态反馈。
 
-账号表支持备注、搜索、状态、批量启停/删除/状态检测、刷新凭据和额度查询。凭据导出需要再次确认管理员密码，并且会返回明文 JSON；只在受信任设备保存导出文件。
+账号列表支持备注、搜索筛选、状态查看、今日签到状态展示，以及单账号签到与批量启停、连通检查、刷新凭据、查询额度、每日签到、成长福利维护和删除。可在 **系统设置** 中开关每日自动签到（按北京时间窗口随机错峰执行）、定期额度同步及中国区成长福利维护；额度恢复后原耗尽账号将自动恢复参与调度。导出凭据时请确认风险并妥善保存明文 JSON 文件。
 
-模型选择支持 Round Robin、Least Connections、单账号/全局并发上限和会话粘性。上游未返回的额度、token usage、上下文长度不会按零或固定常量补造。账号错误、限流、失效凭据和请求失败按实际上游响应记录。
+### 国际站 `X-Device-Token`
 
-## API Key
+部分国际区渠道的 Chat 请求需要桌面端客户端的 `X-Device-Token`。网关支持以下三种提供方式（按优先级从高到低读取）：
 
-默认没有固定 API Key。登录管理后台后打开 **API 密钥** 创建密钥；完整值仅在创建对话框显示一次。支持 `Authorization: Bearer <key>` 和 `x-api-key: <key>`。管理密码与模型 API Key 相互独立。
+1. 环境变量 `WG_INTL_DEVICE_TOKEN`
+2. 环境变量 `WG_INTL_DEVICE_TOKEN_FILE`（支持热读取；设为目录时按账号 UID 匹配 `<uid>.txt` 或 `<uid>` 文件）
+3. 账号凭据 JSON 中的 `device_token` 或 `deviceToken` 字段
+
+令牌须为单行可见 ASCII 字符，长度上限为 131072 字节（128 KiB）。未配置时，请求省略该请求头。
+
+## API Key 与调用示例
+
+系统默认未内置模型调用密钥。请在管理后台 **API 密钥** 页面创建密钥（完整密钥仅在创建时显示一次），或通过环境变量 `WG_API_KEY`（至少 32 字节）配置静态密钥。
+
+请求鉴权支持 `Authorization: Bearer <key>` 与 `x-api-key: <key>`。
 
 ```sh
 curl http://127.0.0.1:8081/v1/models \
@@ -46,53 +76,46 @@ curl http://127.0.0.1:8081/v1/models \
 
 curl http://127.0.0.1:8081/v1/chat/completions \
   -H "Authorization: Bearer $WORKBUDDY_API_KEY" \
-  -H 'Content-Type: application/json' \
+  -H "Content-Type: application/json" \
   -d '{"model":"<可用模型 ID>","messages":[{"role":"user","content":"你好"}],"stream":false}'
 ```
 
-## 协议能力和明确边界
+## 协议与能力范围
 
-| 下游协议 | 支持范围 |
+| 接口 | 支持范围 |
 |---|---|
-| OpenAI Chat Completions | 流式/非流式、文本多轮、reasoning 字段、并行工具调用与回传、上游真实 usage |
-| OpenAI Responses | 文本输入/指令、function tools、输入输出工具回传、流事件和实际 usage |
-| Anthropic Messages | 文本多轮、Tool Use/Tool Result、并行工具事件和实际 usage |
-| Anthropic `count_tokens` | 不支持；返回 `501`，不估算 token |
+| `GET /v1/models` | 动态聚合当前可用账号的模型列表，支持启停控制与别名映射 |
+| `POST /v1/chat/completions` | 流式 / 非流式文本多轮对话、`reasoning_content` 透传、并行工具调用与回传、usage 返回 |
+| `POST /v1/responses` | 文本输入与指令、function tools、工具调用与结果回传、流式事件与 usage |
+| `POST /v1/messages` | 文本多轮对话、Tool Use / Tool Result、并行工具事件与 usage |
+| `POST /v1/messages/count_tokens` | 暂不支持，固定返回 `501` |
 
-上游不支持的字段、图片、内置工具、无法保真的协议能力会明确拒绝。强制函数对象形式的 OpenAI `tool_choice` 在真实上游返回业务错误；网关返回 `unsupported_feature`。Anthropic 的工具选择等不可保真形态会拒绝。没有实际 usage 时响应中省略计数。
+当前仅支持文本输入与标准函数工具调用，暂不支持图像等非文本多模态输入、内置工具、Anthropic beta 特性以及强制指定函数对象的 `tool_choice`（支持 `"auto"`、`"none"`、`"required"`）。
 
-## 网络与安全
+## 从源码构建
 
-管理端和模型 API 可分别设置监听地址。通过 TLS 反向代理向互联网开放管理后台时，需启用 secure cookie，并保护上游账号与数据卷。账号 Token 和代理 URL 认证信息加密保存在 SQLite；主密钥与数据库分开保存在 `/data/master.key`。备份时应在受控环境同时备份数据库和主密钥，避免把密钥放进 Git、公开备份或第三方服务。
+要求：Go 1.26+、Node.js 22+ 与 npm。
 
-代理配置支持直连、HTTP(S)、SOCKS5/SOCKS5h；代理密码只保存在加密数据库中，界面仅显示掩码。额度接口基于已记录的只读上游行为，不修改额度或账号状态。
-
-## 单二进制构建
-
-要求 Go 1.26+、Node.js 22+ 和 npm：
+在项目根目录构建包含前端控制台的可执行文件：
 
 ```sh
 make build
 ./bin/workbuddy
 ```
 
-目标平台二进制：
+交叉编译 Linux 平台二进制：
 
 ```sh
 make linux-amd64
 make linux-arm64
 ```
 
-管理后台静态文件会嵌入带 `webui` 构建标签的二进制。默认端口为 8080 和 8081，数据目录为当前目录 `data/`。配置项可参考 `.env.example`，管理后台初始化令牌位于 `data/admin.key`。
+直接运行二进制文件时，默认监听 `127.0.0.1:8080` 与 `127.0.0.1:8081`，数据保存在当前目录 `./data`；若设置 `WG_ADMIN_AUTH=true`，初始化令牌位于 `data/admin.key`。
 
-## 验证
+## 配置与数据安全
 
-```sh
-cd web && npm ci && npm run typecheck && npm run build
-cd ..
-go test ./...
-go vet ./...
-go test -race ./...
-```
+- 环境变量说明见 [`.env.example`](.env.example)，可配置监听地址（`WG_ADMIN_ADDR`、`WG_API_ADDR`）、数据目录（`WG_DATA_DIR`）、超时参数（`WG_UPSTREAM_TIMEOUT`、`WG_SHUTDOWN_TIMEOUT`）、主密钥（`WG_MASTER_KEY`）及初始化/调用密钥。
+- 出站代理支持直连、系统环境代理、HTTP(S) 与 SOCKS5 / SOCKS5h，可在 **网络代理** 中配置全局默认代理或为单个账号指定独立代理。
+- 备份数据时需同时保存数据目录中的 `gateway.db` 与 `master.key`，并确保数据卷与备份文件处于受控存储环境中。
 
-上游协议资料、验证证据、许可边界与未验证范围见 [`docs/research.md`](docs/research.md)、[`docs/protocol.md`](docs/protocol.md) 和 [`docs/roadmap.md`](docs/roadmap.md)。测试环境 Mock 通过不等于任意账号、区域或未来上游版本已验证。
+更多架构设计、协议细节与研究记录见 [`docs/`](docs/)。

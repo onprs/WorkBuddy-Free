@@ -5,7 +5,7 @@ import BrandMark from './BrandMark.vue'
 import Icon from './Icon.vue'
 import Dashboard from '../views/Dashboard.vue'
 
-const props = defineProps<{ dark: boolean; signingOut: boolean; error: string }>()
+const props = defineProps<{ dark: boolean; authRequired: boolean; signingOut: boolean; error: string }>()
 defineEmits<{ theme: []; logout: [] }>()
 const navigation = [
   { id: 'overview', label: '运行概览', icon: 'grid', group: '工作台', component: Dashboard },
@@ -34,18 +34,18 @@ onUnmounted(() => { window.removeEventListener('hashchange', sync); window.remov
         <div v-for="group in ['工作台', '配置']" :key="group" class="nav-group">
           <div class="nav-label">{{ group }}</div>
           <a v-for="page in navigation.filter((entry) => entry.group === group)" :key="page.id" :href="`#/${page.id}`" :aria-current="page.id === active.id ? 'page' : undefined" class="nav-link" :class="{ 'nav-active': page.id === active.id }" @click="drawer = false">
-            <Icon :name="page.icon" />{{ page.label }}<span v-if="page.id === active.id" class="active-indicator"></span>
+            <Icon :name="page.icon" :size="17" />{{ page.label }}<span v-if="page.id === active.id" class="active-indicator"></span>
           </a>
         </div>
       </nav>
-      <div class="sidebar-foot"><span class="sidebar-shield"><Icon name="shield" :size="16" /></span><span><b>管理员会话</b><small>网关管理权限</small></span></div>
+      <div class="sidebar-foot"><span class="sidebar-shield"><Icon name="shield" :size="16" /></span><span><b>{{ props.authRequired ? '管理员会话' : '本地控制台' }}</b><small>网关管理权限</small></span></div>
     </aside>
     <div class="shell-body">
       <header class="topbar">
         <div class="crumb"><button class="icon-button menu-button" aria-label="打开导航" aria-controls="navigation" :aria-expanded="drawer" @click="drawer = !drawer"><Icon name="menu" /></button><span class="crumb-root">网关控制台</span><Icon class="crumb-root" name="chevron" :size="13" /><b>{{ active.label }}</b></div>
         <div class="top-actions">
           <button class="icon-button" :aria-label="props.dark ? '切换到浅色主题' : '切换到深色主题'" :title="props.dark ? '浅色主题' : '深色主题'" @click="$emit('theme')"><Icon :name="props.dark ? 'sun' : 'moon'" /></button>
-          <span class="top-divider"></span><button class="logout-button" :disabled="signingOut" aria-label="退出登录" @click="$emit('logout')"><Icon name="logout" :size="17" /><span>{{ signingOut ? '正在退出' : '退出登录' }}</span></button>
+          <template v-if="props.authRequired"><span class="top-divider"></span><button class="logout-button" :disabled="signingOut" aria-label="退出登录" @click="$emit('logout')"><Icon name="logout" :size="17" /><span>{{ signingOut ? '正在退出' : '退出登录' }}</span></button></template>
         </div>
       </header>
       <main class="content">

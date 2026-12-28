@@ -71,16 +71,27 @@ func (g *Gateway) RefreshQuota(ctx context.Context, id string) error {
 	if err := g.checkMaintenance(ctx, account); err != nil {
 		return err
 	}
+	return g.refreshQuotaForAccount(ctx, account)
+}
+
+func (g *Gateway) refreshQuotaForAccount(ctx context.Context, account credential.Credential) error {
+	var err error
 	account, err = g.freshAccount(ctx, account)
 	if err != nil {
 		return err
 	}
-	quota, err := g.Provider.Quota(g.accountContext(ctx, account), account)
+	quota, err := g.Provider.QuotaWithExpiry(g.accountContext(ctx, account), account)
+	if unauthorized(err) && account.RefreshToken != "" {
+		if refreshed, rerr := g.refresh(ctx, account); rerr == nil {
+			account = refreshed
+			quota, err = g.Provider.QuotaWithExpiry(g.accountContext(ctx, account), account)
+		}
+	}
 	if err != nil {
 		g.observeFailure(ctx, account, err)
 		return err
 	}
-	return g.Store.SaveQuota(ctx, store.AccountState{AccountID: id, Plan: quota.Plan, QuotaRemaining: quota.Remaining,
+	return g.Store.SaveQuota(ctx, store.AccountState{AccountID: account.ID, Plan: quota.Plan, QuotaRemaining: quota.Remaining,
 		QuotaTotal: quota.Total, QuotaUnit: quota.Unit, QuotaResetAt: quota.ResetAt})
 }
 

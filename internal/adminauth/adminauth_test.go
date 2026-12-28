@@ -200,3 +200,33 @@ func TestPasswordFailureAndSuccessfulLogin(t *testing.T) {
 		t.Fatalf("login status=%d", good.Code)
 	}
 }
+
+func TestOptionalAuthSkipsLoginWhileEnforcingSameOrigin(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "optional.db"), bytes.Repeat([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := NewWithOptions(db, "", false, false)
+
+	w := request(s, http.MethodGet, "/admin/session", "", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("session status=%d", w.Code)
+	}
+	var payload map[string]bool
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload["authenticated"] || !payload["initialized"] || payload["auth_required"] {
+		t.Fatalf("unexpected optional auth session: %+v", payload)
+	}
+	getReq := httptest.NewRequest(http.MethodGet, "http://example.test/admin/api/accounts", nil)
+	if !s.Authorized(getReq) {
+		t.Fatal("GET should be authorized without login in optional mode")
+	}
+	crossPost := httptest.NewRequest(http.MethodPost, "http://example.test/admin/api/accounts/batch", nil)
+	crossPost.Header.Set("Origin", "https://evil.test")
+	if s.Authorized(crossPost) {
+		t.Fatal("cross-origin write should still be blocked")
+	}
+}

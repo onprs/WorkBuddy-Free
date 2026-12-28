@@ -1,11 +1,14 @@
-export interface Session { initialized: boolean; authenticated: boolean }
+export interface Session { initialized: boolean; authenticated: boolean; auth_required?: boolean }
 export interface Items<T> { items: T[] | null }
 export interface Account {
-  id: string; region: string; nickname?: string; uid?: string; note?: string
+  id: string; region: string; nickname?: string; uid?: string; enterprise?: boolean; note?: string
   access_token: string; enabled: boolean; status: string; expires_at?: string; plan?: string
   quota_remaining?: number; quota_total?: number; quota_unit?: string; quota_reset_at?: string
   last_used_at?: string; last_refresh_at?: string; last_error?: string
   requests: number; tokens?: number; concurrency: number; proxy_id?: string
+  checkin_day?: string; checkin_status?: string; checkin_attempts?: number
+  checkin_streak?: number; checkin_credit?: number; checkin_last_at?: string
+  checkin_next_at?: string; checkin_message?: string
 }
 export interface RequestLog {
   request_id: string; started_at: string; account_id: string; model: string; protocol: string
@@ -30,11 +33,19 @@ export interface APIKey { id: string; prefix: string; note?: string; enabled: bo
 export interface Settings {
   strategy: 'round_robin' | 'least_connections'; global_concurrency: number; account_concurrency: number
   request_timeout_seconds: number; refresh_interval_seconds: number; log_retention_days: number; global_proxy_id: string
+  auto_checkin_enabled: boolean; checkin_window_start: string; checkin_window_end: string; checkin_retry_end: string
+  auto_welfare_enabled: boolean; auto_quota_sync_enabled: boolean
 }
 export interface ResultCount { succeeded: number; failed: number }
-export interface BatchResult extends ResultCount { items: { id: string; status: string; error?: string }[] | null }
+export interface BatchResult extends ResultCount { items: { id: string; status: string; message?: string; error?: string }[] | null }
 export interface ImportResult extends ResultCount {
   items: { index: number; status: 'new' | 'update' | 'imported' | 'failed'; error?: string; account?: Partial<Account> }[] | null
 }
-export interface OAuthStart { id: string; auth_url: string; expires_at?: string }
-export interface OAuthPoll { status: string; message?: string }
+export interface OAuthAccountInfo {
+  id: string; region: string; uid?: string; nickname?: string; domain?: string; enterprise_id?: string
+}
+export interface OAuthStart { id: string; region?: string; auth_url: string; expires_at?: string }
+export interface OAuthPoll {
+  status: string; message?: string; exists?: boolean; updated?: boolean
+  account?: OAuthAccountInfo; existing?: OAuthAccountInfo
+}

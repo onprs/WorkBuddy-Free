@@ -20,7 +20,7 @@ const params = computed(() => {
   const query = new URLSearchParams({ limit: String(pageSize), offset: String((page.value - 1) * pageSize) })
   if (from.value != null) query.set('from', new Date(from.value).toISOString())
   if (to.value != null) query.set('to', new Date(to.value).toISOString())
-  if (account.value) query.set('account', account.value)
+  if (account.value) query.set('account_id', account.value)
   if (model.value.trim()) query.set('model', model.value.trim())
   if (status.value) query.set('status', status.value)
   return query.toString()
@@ -46,7 +46,11 @@ function updateRange(value: [number, number] | null) {
   from.value = value?.[0] ?? null
   to.value = value?.[1] ?? null
 }
-watch([from, to, account, model, status, page], reload)
+watch([from, to, account, model, status], () => {
+  if (page.value !== 1) page.value = 1
+  else void reload()
+})
+watch(page, reload)
 onMounted(() => { void reload(); void accounts.reload() })
 </script>
 

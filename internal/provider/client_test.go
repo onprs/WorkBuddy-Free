@@ -3,6 +3,7 @@ package provider
 import (
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -584,4 +585,118 @@ func TestRefreshRotatesToken(t *testing.T) {
 func mustMarshal(value any) string {
 	data, _ := json.Marshal(value)
 	return string(data)
+}
+
+func makeTestJWT(claims map[string]any) string {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	payloadRaw, _ := json.Marshal(claims)
+	payload := base64.RawURLEncoding.EncodeToString(payloadRaw)
+	return header + "." + payload + ".sig"
+}
+
+func TestOAuthPollFallsBackToJWTWhenLoginAccountReturns12151(t *testing.T) {
+	jwtToken := makeTestJWT(map[string]any{
+		"sub":      "qq-user-1001",
+		"nickname": "QQTester",
+		"iss":      "https://www.codebuddy.cn/auth/realms/copilot",
+		"exp":      time.Now().Add(time.Hour).Unix(),
+	})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/plugin/auth/state":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"state":"state-qq","authUrl":"https://copilot.tencent.com/login?platform=CLI&state=state-qq"}}`))
+		case "/v2/plugin/auth/token":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"` + jwtToken + `","refreshToken":"rt-qq","expiresIn":600,"domain":"www.codebuddy.cn"}}`))
+		case "/v2/plugin/login/account":
+			_, _ = w.Write([]byte(`{"code":12151,"msg":"12151:not choose login account"}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client := New(time.Second)
+	client.HTTP = server.Client()
+	client.Bases["cn"] = server.URL
+
+	login, err := client.StartLoginWithOptions(context.Background(), "cn", LoginOptions{ForceLogin: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(login.AuthURL, "force_login=true") {
+		t.Fatalf("AuthURL missing force_login=true: %s", login.AuthURL)
+	}
+	account, pending, err := client.PollLogin(context.Background(), login.ID)
+	if err != nil || pending || account == nil {
+		t.Fatalf("poll=%#v pending=%v err=%v", account, pending, err)
+	}
+	if account.ID != "cn:qq-user-1001" || account.UID != "qq-user-1001" || account.Nickname != "QQTester" || account.Domain != "www.codebuddy.cn" || account.RefreshToken != "rt-qq" {
+		t.Fatalf("unexpected fallback account %#v", account)
+	}
+}
+
+func TestOAuthStageConfirmAndCancelLifecycle(t *testing.T) {
+	tokenCalls := 0
+	jwtToken := makeTestJWT(map[string]any{
+		"sub":                "staged-user",
+		"preferred_username": "StagedNick",
+		"iss":                "https://www.workbuddy.ai/auth/realms/copilot",
+		"exp":                time.Now().Add(time.Hour).Unix(),
+	})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/plugin/auth/state":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"state":"state-stage","authUrl":"https://www.workbuddy.ai/login?platform=workbuddy-ai&state=state-stage"}}`))
+		case "/v2/plugin/auth/token":
+			tokenCalls++
+			_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"` + jwtToken + `","refreshToken":"rt-stage","expiresIn":600,"domain":"www.workbuddy.ai"}}`))
+		case "/v2/plugin/login/account":
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client := New(time.Second)
+	client.HTTP = server.Client()
+	client.Bases["intl"] = server.URL
+
+	login1, err := client.StartLogin(context.Background(), "intl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct1, pending, err := client.StageLogin(context.Background(), login1.ID)
+	if err != nil || pending || acct1 == nil || acct1.Nickname != "StagedNick" {
+		t.Fatalf("first stage=%#v pending=%v err=%v", acct1, pending, err)
+	}
+	acct2, pending, err := client.StageLogin(context.Background(), login1.ID)
+	if err != nil || pending || acct2 == nil || acct2.ID != acct1.ID {
+		t.Fatalf("second stage=%#v pending=%v err=%v", acct2, pending, err)
+	}
+	if tokenCalls != 1 {
+		t.Fatalf("expected cached stage result with 1 upstream token poll, got %d", tokenCalls)
+	}
+	peeked, err := client.PeekPendingLogin(login1.ID)
+	if err != nil || peeked.ID != "intl:staged-user" {
+		t.Fatalf("peek=%#v err=%v", peeked, err)
+	}
+	if !client.CancelLogin(login1.ID) {
+		t.Fatal("CancelLogin returned false")
+	}
+	if _, err := client.PeekPendingLogin(login1.ID); err == nil {
+		t.Fatal("canceled session should not stay peekable")
+	}
+
+	login2, err := client.StartLogin(context.Background(), "intl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, pending, err := client.StageLogin(context.Background(), login2.ID); err != nil || pending {
+		t.Fatalf("stage2 pending=%v err=%v", pending, err)
+	}
+	client.CompleteLogin(login2.ID)
+	if _, err := client.PeekPendingLogin(login2.ID); err == nil {
+		t.Fatal("completed session remained peekable")
+	}
 }

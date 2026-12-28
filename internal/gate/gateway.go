@@ -30,6 +30,10 @@ type Gateway struct {
 	catalogSlots   chan struct{}
 	flightMu       sync.Mutex
 	flights        map[string]*refreshFlight
+	checkinMu      sync.Mutex
+	checkinActive  map[string]bool
+	nowFn          func() time.Time
+	randOffsetFn   func(time.Duration) (time.Duration, error)
 }
 
 func New(db *store.Store, upstream *provider.Client, logger *slog.Logger) *Gateway {
@@ -37,7 +41,8 @@ func New(db *store.Store, upstream *provider.Client, logger *slog.Logger) *Gatew
 		logger = slog.Default()
 	}
 	return &Gateway{Store: db, Provider: upstream, Logger: logger, scheduler: scheduler.New(),
-		catalog: make(map[string]catalogCache), catalogFlights: make(map[string]*catalogFlight), catalogSlots: make(chan struct{}, 4), flights: make(map[string]*refreshFlight)}
+		catalog: make(map[string]catalogCache), catalogFlights: make(map[string]*catalogFlight), catalogSlots: make(chan struct{}, 4), flights: make(map[string]*refreshFlight),
+		checkinActive: make(map[string]bool), nowFn: time.Now, randOffsetFn: randomCheckinOffset}
 }
 
 func (g *Gateway) LoadConfiguration(ctx context.Context) error {
@@ -109,16 +114,41 @@ func (g *Gateway) accountContext(ctx context.Context, account credential.Credent
 	return transport.WithProxy(ctx, g.Settings().GlobalProxyID)
 }
 
-// RunMaintenance 自动续期和更新目录；上游冷却期间不探测该账号。
+// RunMaintenance 自动续期、更新目录、同步额度并按方案 A 执行每日签到调度。
 func (g *Gateway) RunMaintenance(ctx context.Context) {
+	if err := g.Store.RecoverInterruptedCheckins(ctx); err != nil {
+		g.Logger.Warn("checkin_recovery_failed", "error", err.Error())
+	}
+	lastCatalog := time.Time{}
+	lastQuotaSync := time.Time{}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	if g.Settings().AutoCheckinEnabled {
+		g.tickCheckin(ctx)
+	}
 	for ctx.Err() == nil {
-		wait := time.NewTimer(time.Duration(g.Settings().RefreshIntervalSeconds) * time.Second)
 		select {
 		case <-ctx.Done():
-			wait.Stop()
 			return
-		case <-wait.C:
+		case now := <-ticker.C:
+			settings := g.Settings()
+			if settings.AutoCheckinEnabled {
+				g.tickCheckin(ctx)
+			}
+			catalogEvery := time.Duration(settings.RefreshIntervalSeconds) * time.Second
+			if catalogEvery < 15*time.Second {
+				catalogEvery = 15 * time.Second
+			}
+			if lastCatalog.IsZero() || now.Sub(lastCatalog) >= catalogEvery {
+				lastCatalog = now
+				_, _, _, _ = g.Catalog(ctx, false)
+				g.refreshExpiringCredentials(ctx)
+			}
+			if settings.AutoQuotaSyncEnabled && (lastQuotaSync.IsZero() || now.Sub(lastQuotaSync) >= 30*time.Minute) {
+				lastQuotaSync = now
+				g.syncAllQuotas(ctx)
+			}
 		}
-		_, _, _, _ = g.Catalog(ctx, false)
 	}
 }

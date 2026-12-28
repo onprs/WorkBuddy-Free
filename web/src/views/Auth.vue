@@ -41,7 +41,7 @@ async function submit() {
       <NAlert v-else-if="notice" type="info" class="space-bottom">{{ notice }}</NAlert>
       <form class="form-stack" @submit.prevent="submit">
         <label v-if="!initialized" class="field">初始化令牌<NInput v-model:value="token" type="password" :input-props="{ autocomplete: 'off' }" placeholder="输入一次性令牌" /></label>
-        <label class="field">{{ initialized ? '管理员密码' : '设置管理员密码' }}<NInput v-model:value="password" type="password" :input-props="{ autocomplete: initialized ? 'current-password' : 'new-password' }" placeholder="输入管理员密码" /></label>
+        <label class="field">{{ initialized ? '管理员密码' : '设置管理员密码（12–72 位）' }}<NInput v-model:value="password" type="password" :input-props="{ autocomplete: initialized ? 'current-password' : 'new-password' }" :placeholder="initialized ? '输入管理员密码' : '输入 12–72 位管理员密码'" /></label>
         <label v-if="!initialized" class="field">确认密码<NInput v-model:value="confirmation" type="password" :input-props="{ autocomplete: 'new-password' }" placeholder="再次输入密码" /></label>
         <NButton block type="primary" attr-type="submit" size="large" :loading="busy">{{ initialized ? '登录' : '完成初始化' }}</NButton>
       </form>

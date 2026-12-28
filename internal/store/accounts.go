@@ -108,9 +108,23 @@ func (s *Store) RecordRefresh(ctx context.Context, id string) error {
 }
 
 func (s *Store) SaveQuota(ctx context.Context, value AccountState) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE account_state SET plan=?,quota_remaining=?,quota_total=?,quota_unit=?,quota_reset_at=?,quota_updated_at=? WHERE account_id=?`,
-		value.Plan, value.QuotaRemaining, value.QuotaTotal, value.QuotaUnit, value.QuotaResetAt, time.Now().Unix(), value.AccountID)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().Unix()
+	if _, err := tx.ExecContext(ctx, `UPDATE account_state SET plan=?,quota_remaining=?,quota_total=?,quota_unit=?,quota_reset_at=?,quota_updated_at=? WHERE account_id=?`,
+		value.Plan, value.QuotaRemaining, value.QuotaTotal, value.QuotaUnit, value.QuotaResetAt, now, value.AccountID); err != nil {
+		return err
+	}
+	if value.QuotaRemaining != nil && *value.QuotaRemaining > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE account_state SET status='Active',last_error='',ready_at=0 WHERE account_id=? AND status='Exhausted'`,
+			value.AccountID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 type AccountPatch struct {

@@ -31,13 +31,55 @@ const actionError = ref('')
 const actionNotice = ref('')
 const dialogError = ref('')
 const batchResult = ref<BatchResult>()
-const statusNames: Record<string, string> = { available: '可用', ready: '可用', active: '正常', healthy: '正常', enabled: '已启用', disabled: '已停用', expired: '已过期', refreshing: '刷新中', error: '异常', unknown: '未知', rate_limited: '限流中', cooldown: '冷却中', quota_exhausted: '额度耗尽', needs_reauth: '需重新授权', reauth_required: '需重新授权' }
-function statusText(row: Account) { return !row.enabled ? '已停用' : statusNames[row.status] || row.status || '未知' }
+const statusNames: Record<string, string> = { available: '可用', ready: '可用', active: '正常', healthy: '正常', enabled: '已启用', disabled: '已停用', expired: '已过期', refreshing: '刷新中', error: '异常', unknown: '未知', ratelimited: '限流中', rate_limited: '限流中', cooldown: '冷却中', exhausted: '额度耗尽', quota_exhausted: '额度耗尽', invalid: '需重新授权', needs_reauth: '需重新授权', reauth_required: '需重新授权' }
+const errorNames: Record<string, string> = {
+  upstream_unauthorized: '账号凭据已失效，请重新授权登录。',
+  upstream_account_restricted: '账号受上游限制，请检查账号状态。',
+  upstream_quota_exhausted: '账号可用额度已耗尽，等待补充或签到恢复。',
+  upstream_rate_limited: '上游触发限流，账号正在短暂冷却中。',
+  upstream_unavailable: '上游服务暂时不可用，稍后自动恢复。',
+}
+function formatAccountError(code?: string) {
+  if (!code) return ''
+  return errorNames[code] || code
+}
+function statusText(row: Account) {
+  if (!row.enabled) return '已停用'
+  const key = (row.status || '').toLowerCase()
+  return statusNames[key] || row.status || '未知'
+}
 function statusTone(row: Account) {
   if (!row.enabled) return 'neutral'
-  if (['available', 'ready', 'active', 'healthy', 'enabled'].includes(row.status)) return 'good'
-  if (['expired', 'error', 'quota_exhausted', 'needs_reauth', 'reauth_required'].includes(row.status)) return 'bad'
+  const key = (row.status || '').toLowerCase()
+  if (['available', 'ready', 'active', 'healthy', 'enabled'].includes(key)) return 'good'
+  if (['expired', 'error', 'exhausted', 'quota_exhausted', 'invalid', 'needs_reauth', 'reauth_required'].includes(key)) return 'bad'
   return 'neutral'
+}
+const checkinLabels: Record<string, string> = { checked: '已签', already: '已签', pending: '待签', running: '签到中', inactive: '未开启', missed: '未签', failed: '失败', unsupported: '—', disabled: '已停用' }
+function checkinText(row: Account) {
+  if (row.enterprise || row.checkin_status === 'unsupported') return '—'
+  return checkinLabels[row.checkin_status || ''] || '待签'
+}
+function checkinTone(row: Account) {
+  if (row.checkin_status === 'checked' || row.checkin_status === 'already') return 'good'
+  if (row.checkin_status === 'failed') return 'bad'
+  return 'neutral'
+}
+function clockTime(value?: string) {
+  if (!value) return ''
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return ''
+  return `${String(parsed.getHours()).padStart(2, '0')}:${String(parsed.getMinutes()).padStart(2, '0')}`
+}
+function checkinSub(row: Account) {
+  if (row.enterprise || row.checkin_status === 'unsupported') return '企业号不适用'
+  const parts: string[] = []
+  if (row.checkin_credit != null && row.checkin_credit > 0) parts.push(`+${num(row.checkin_credit)} 积分`)
+  if (row.checkin_streak && row.checkin_streak > 0) parts.push(`连签 ${num(row.checkin_streak)} 天`)
+  if (parts.length) return parts.join(' · ')
+  const next = clockTime(row.checkin_next_at)
+  if (next && (row.checkin_status === 'pending' || row.checkin_status === 'failed')) return `计划 ${next}`
+  return row.checkin_message || '—'
 }
 const filters = computed(() => [
   { label: '全部状态', value: '' },
@@ -56,9 +98,10 @@ const proxyOptions = computed(() => {
   if (proxy.value && !options.some((row) => row.value === proxy.value)) options.push({ label: `当前代理 · ${proxy.value}`, value: proxy.value })
   return options
 })
-const actions = [{ value: 'enable', label: '启用' }, { value: 'disable', label: '停用' }, { value: 'check', label: '检查状态' }, { value: 'refresh', label: '刷新凭据' }, { value: 'quota', label: '查询额度' }] as const
+const actions = [{ value: 'enable', label: '启用' }, { value: 'disable', label: '停用' }, { value: 'check', label: '检查状态' }, { value: 'refresh', label: '刷新凭据' }, { value: 'quota', label: '查询额度' }, { value: 'checkin', label: '每日签到' }, { value: 'welfare', label: '福利维护' }] as const
 type Action = (typeof actions)[number]['value'] | 'delete'
 const resultLabel: Record<string, string> = { success: '成功', ok: '成功', succeeded: '成功', failed: '失败', error: '失败', enabled: '已启用', disabled: '已停用', deleted: '已删除', refreshed: '已刷新' }
+const checkinBusyId = ref('')
 function choose(id: string, value: boolean) { if (value) selection.value.add(id); else selection.value.delete(id) }
 function chooseVisible(value: boolean) { for (const row of visible.value) choose(row.id, value) }
 function edit(row: Account) {
@@ -90,6 +133,22 @@ async function batch(action: Action) {
     else actionError.value = messageOf(failure)
   } finally { busy.value = false }
 }
+async function checkinOne(row: Account, welfare = false) {
+  if (busy.value || checkinBusyId.value) return
+  checkinBusyId.value = row.id
+  actionError.value = ''
+  actionNotice.value = ''
+  try {
+    const resp = await api<{ ok: boolean; result?: { message?: string }; message?: string }>(`${endpoint}/checkin`, { method: 'POST', body: { id: row.id, welfare } })
+    if (resp.ok) actionNotice.value = resp.result?.message || '操作已完成。'
+    else actionError.value = resp.message || '操作未成功。'
+    await reload()
+  } catch (failure) {
+    actionError.value = messageOf(failure)
+  } finally {
+    checkinBusyId.value = ''
+  }
+}
 function exported() { close(); actionNotice.value = '已发起 JSON 下载，请妥善保管文件。' }
 onMounted(reload)
 </script>
@@ -104,7 +163,7 @@ onMounted(reload)
   <NAlert v-if="actionNotice" class="space-bottom" type="success" closable @close="actionNotice = ''">{{ actionNotice }}</NAlert>
   <NAlert v-if="batchResult" class="space-bottom" :type="batchResult.failed ? 'warning' : 'success'" closable @close="batchResult = undefined">
     <b>批量操作：成功 {{ batchResult.succeeded }} 个，失败 {{ batchResult.failed }} 个。</b>
-    <details v-if="batchResult.items?.length"><summary>查看逐项结果</summary><ul class="feedback-list"><li v-for="entry in batchResult.items" :key="entry.id">{{ entry.id }} · {{ resultLabel[entry.status] || entry.status }}<span v-if="entry.error"> · {{ entry.error }}</span></li></ul></details>
+    <details v-if="batchResult.items?.length"><summary>查看逐项结果</summary><ul class="feedback-list"><li v-for="entry in batchResult.items" :key="entry.id">{{ entry.id }} · {{ resultLabel[entry.status] || entry.status }}<span v-if="entry.message"> · {{ entry.message }}</span><span v-else-if="entry.error"> · {{ entry.error }}</span></li></ul></details>
   </NAlert>
   <section v-if="data" class="panel">
     <header class="table-toolbar">
@@ -120,16 +179,17 @@ onMounted(reload)
     </div>
     <div v-if="visible.length" class="table-scroll">
       <table class="data-table accounts-table">
-        <thead><tr><th><NCheckbox :checked="visibleSelected === visible.length" :indeterminate="visibleSelected > 0 && visibleSelected < visible.length" :aria-label="'选择当前列表所有账号'" @update:checked="chooseVisible" /></th><th>账号</th><th>区域 / 套餐</th><th>状态</th><th>额度</th><th>请求 / 并发</th><th>最后使用</th><th>操作</th></tr></thead>
+        <thead><tr><th class="col-check"><NCheckbox :checked="visibleSelected === visible.length" :indeterminate="visibleSelected > 0 && visibleSelected < visible.length" :aria-label="'选择当前列表所有账号'" @update:checked="chooseVisible" /></th><th>账号</th><th>区域 / 套餐</th><th>状态</th><th>今日签到</th><th>额度</th><th>请求 / 并发</th><th>最后使用</th><th class="col-actions">操作</th></tr></thead>
         <tbody><tr v-for="row in visible" :key="row.id">
-          <td><NCheckbox :checked="selection.has(row.id)" :aria-label="`选择账号 ${row.nickname || row.id}`" @update:checked="(value) => choose(row.id, value)" /></td>
-          <td><strong>{{ row.nickname || row.uid || row.id }}</strong><small class="table-sub">{{ row.note || row.id }}</small></td>
+          <td class="col-check"><NCheckbox :checked="selection.has(row.id)" :aria-label="`选择账号 ${row.nickname || row.id}`" @update:checked="(value) => choose(row.id, value)" /></td>
+          <td><strong>{{ row.nickname || row.uid || row.id }}</strong><small class="table-sub text-mono">{{ row.note || row.id }}</small></td>
           <td>{{ region(row.region) }}<small class="table-sub">{{ row.plan || '—' }}</small></td>
           <td><span class="badge" :class="statusTone(row)">{{ statusText(row) }}</span></td>
+          <td :title="row.checkin_message || ''"><span class="badge" :class="checkinTone(row)">{{ checkinText(row) }}</span><small class="table-sub">{{ checkinSub(row) }}</small></td>
           <td>{{ amount(row.quota_remaining, row.quota_unit) }}<small v-if="row.quota_total != null" class="table-sub">总额度 {{ amount(row.quota_total, row.quota_unit) }}</small></td>
           <td>{{ num(row.requests) }} / {{ num(row.concurrency) }}<small v-if="row.tokens != null" class="table-sub">Token {{ num(row.tokens) }}</small></td>
           <td>{{ date(row.last_used_at) }}</td>
-          <td><NButton size="small" text type="primary" @click="edit(row)">详情 / 编辑</NButton></td>
+          <td class="col-actions"><div class="row-actions"><NButton v-if="!row.enterprise" size="small" text type="primary" :loading="checkinBusyId === row.id" :disabled="busy || !!checkinBusyId" @click="checkinOne(row)">签到</NButton><NButton size="small" text type="primary" @click="edit(row)">详情 / 编辑</NButton></div></td>
         </tr></tbody>
       </table>
     </div>
@@ -145,10 +205,10 @@ onMounted(reload)
   </ModalPanel>
   <ModalPanel v-if="dialog === 'edit' && editing" title="账号详情 / 编辑" :busy="busy" wide @close="close">
     <form class="form-stack" @submit.prevent="save">
-      <dl class="detail-grid"><div><dt>账号 ID</dt><dd class="break-text">{{ editing.id }}</dd></div><div><dt>UID</dt><dd>{{ editing.uid || '—' }}</dd></div><div><dt>访问令牌</dt><dd>{{ editing.access_token ? '••••••••' : '—' }}</dd></div><div><dt>凭据过期</dt><dd>{{ date(editing.expires_at) }}</dd></div><div><dt>上次刷新</dt><dd>{{ date(editing.last_refresh_at) }}</dd></div><div><dt>额度重置</dt><dd>{{ date(editing.quota_reset_at) }}</dd></div></dl>
-      <NAlert v-if="editing.last_error" type="warning" title="账号最近错误">{{ editing.last_error }}</NAlert>
+      <dl class="detail-grid"><div><dt>账号 ID</dt><dd class="break-text">{{ editing.id }}</dd></div><div><dt>UID</dt><dd>{{ editing.uid || '—' }}</dd></div><div><dt>访问令牌</dt><dd>{{ editing.access_token ? '••••••••' : '—' }}</dd></div><div><dt>凭据过期</dt><dd>{{ date(editing.expires_at) }}</dd></div><div><dt>上次刷新</dt><dd>{{ date(editing.last_refresh_at) }}</dd></div><div><dt>额度重置</dt><dd>{{ date(editing.quota_reset_at) }}</dd></div><div><dt>今日签到</dt><dd>{{ checkinText(editing) }} · {{ editing.checkin_message || '—' }}</dd></div><div><dt>上次签到</dt><dd>{{ date(editing.checkin_last_at) }}</dd></div></dl>
+      <NAlert v-if="editing.last_error" type="warning" title="账号最近错误">{{ formatAccountError(editing.last_error) }}</NAlert>
       <NAlert v-if="dialogError" type="error">{{ dialogError }}</NAlert>
-      <label class="field">账号备注<NInput v-model:value="note" placeholder="添加内部备注" :disabled="busy" /></label>
+      <label class="field">账号备注<NInput v-model:value="note" placeholder="添加账号备注" :disabled="busy" /></label>
       <label class="field">出站代理<NSelect v-model:value="proxy" :options="proxyOptions" :loading="proxyList.loading.value" :disabled="busy || proxyList.loading.value" /></label>
       <NAlert v-if="proxyList.error.value" type="warning" title="无法读取出站代理列表">{{ proxyList.error.value }}</NAlert>
       <div class="switch-field"><label for="account-enabled">参与网关调度</label><NSwitch id="account-enabled" v-model:value="enabled" :disabled="busy" /></div>

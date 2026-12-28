@@ -20,6 +20,7 @@ type Config struct {
 	DataDir             string
 	AdminKey            string
 	AdminKeyFile        string
+	AdminAuthEnabled    bool
 	AdminSecureCookie   bool
 	APIKey              string
 	IntlDeviceToken     string
@@ -37,6 +38,7 @@ func Load() (Config, error) {
 		APIKey:              strings.TrimSpace(os.Getenv("WG_API_KEY")),
 		IntlDeviceToken:     strings.TrimSpace(os.Getenv("WG_INTL_DEVICE_TOKEN")),
 		IntlDeviceTokenFile: env("WG_INTL_DEVICE_TOKEN_FILE", ""),
+		AdminAuthEnabled:    strings.EqualFold(strings.TrimSpace(os.Getenv("WG_ADMIN_AUTH")), "true"),
 		AdminSecureCookie:   strings.EqualFold(strings.TrimSpace(os.Getenv("WG_ADMIN_COOKIE_SECURE")), "true"),
 		UpstreamTimeout:     30 * time.Second,
 		ShutdownTimeout:     10 * time.Second,

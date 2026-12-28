@@ -58,7 +58,7 @@ func (s *Server) accountsRoute(w http.ResponseWriter, r *http.Request, p []strin
 		if e := decodeJSON(w, r, &b, 64<<10); e != nil {
 			return
 		}
-		if len(b.IDs) > 100 || s.Auth == nil || !s.Auth.ConfirmPassword(r.Context(), b.Password) {
+		if len(b.IDs) > 100 || (s.Auth != nil && s.Auth.AuthRequired() && !s.Auth.ConfirmPassword(r.Context(), b.Password)) {
 			writeJSONError(w, 403, "confirmation_failed", "管理员密码验证失败")
 			return
 		}
@@ -74,6 +74,42 @@ func (s *Server) accountsRoute(w http.ResponseWriter, r *http.Request, p []strin
 		writeJSON(w, 200, map[string]any{"version": 1, "accounts": items})
 		return
 	}
+	if len(p) == 2 && p[1] == "checkin" && r.Method == http.MethodPost {
+		var b struct {
+			ID      string `json:"id"`
+			Welfare bool   `json:"welfare"`
+		}
+		if e := decodeJSON(w, r, &b, 16<<10); e != nil {
+			return
+		}
+		if strings.TrimSpace(b.ID) == "" {
+			writeJSONError(w, 400, "invalid_request", "缺少账号 ID")
+			return
+		}
+		var (
+			res gate.CheckinActionResult
+			e   error
+		)
+		if b.Welfare {
+			res, e = s.Gateway.RunWelfareAccount(ctx, b.ID)
+		} else {
+			res, e = s.Gateway.CheckinAccount(ctx, b.ID)
+		}
+		if e != nil {
+			if res.Message != "" {
+				writeJSON(w, 200, map[string]any{"ok": false, "outcome": res.Outcome, "message": res.Message})
+				return
+			}
+			if errors.Is(e, gate.ErrCheckinBusy) {
+				writeJSON(w, 200, map[string]any{"ok": false, "outcome": "busy", "message": "该账号正在签到中，请稍候"})
+				return
+			}
+			apiError(w, e)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "result": res})
+		return
+	}
 	if len(p) == 1 && r.Method == http.MethodGet {
 		accounts, err := s.Store.ListAccounts()
 		if err != nil {
@@ -85,27 +121,41 @@ func (s *Server) accountsRoute(w http.ResponseWriter, r *http.Request, p []strin
 			apiError(w, err)
 			return
 		}
+		checkins, err := s.Store.AccountCheckins(ctx)
+		if err != nil {
+			apiError(w, err)
+			return
+		}
 		usages, err := s.Store.AccountUsage(ctx)
 		if err != nil {
 			apiError(w, err)
 			return
 		}
 		_, concurrency := s.Gateway.Concurrency()
+		now := time.Now()
+		nowMS := now.UnixMilli()
 		out := make([]map[string]any, 0, len(accounts))
 		for _, a := range accounts {
-			m := map[string]any{"id": a.ID, "region": a.Region, "nickname": a.Nickname, "uid": a.UID, "note": a.Note, "access_token": a.Public().AccessToken, "enabled": a.Enabled, "proxy_id": a.ProxyID, "requests": int64(0), "concurrency": concurrency[a.ID]}
+			m := map[string]any{
+				"id": a.ID, "region": a.Region, "nickname": a.Nickname, "uid": a.UID,
+				"enterprise": strings.TrimSpace(a.EnterpriseID) != "", "note": a.Note,
+				"access_token": a.Public().AccessToken, "enabled": a.Enabled, "proxy_id": a.ProxyID,
+				"requests": int64(0), "concurrency": concurrency[a.ID],
+			}
 			if a.ExpiresAt > 0 {
 				m["expires_at"] = time.Unix(a.ExpiresAt, 0).UTC()
 			}
-		if u, ok := usages[a.ID]; ok {
-			m["requests"] = u.Requests
-			if u.TotalTokens != nil { m["tokens"] = *u.TotalTokens }
-			if u.LastUsedAt != nil {
+			if u, ok := usages[a.ID]; ok {
+				m["requests"] = u.Requests
+				if u.TotalTokens != nil {
+					m["tokens"] = *u.TotalTokens
+				}
+				if u.LastUsedAt != nil {
 					m["last_used_at"] = u.LastUsedAt
 				}
 			}
 			st := states[a.ID]
-			m["status"] = gate.EffectiveStatus(a, st, time.Now())
+			m["status"] = gate.EffectiveStatus(a, st, now)
 			if st.Plan != "" {
 				m["plan"] = st.Plan
 			}
@@ -126,6 +176,27 @@ func (s *Server) accountsRoute(w http.ResponseWriter, r *http.Request, p []strin
 			}
 			if st.QuotaResetAt > 0 {
 				m["quota_reset_at"] = time.Unix(st.QuotaResetAt, 0).UTC()
+			}
+			ck := gate.EffectiveCheckinView(a, checkins[a.ID], now)
+			m["checkin_day"] = ck.PlanDay
+			m["checkin_status"] = ck.Status
+			m["checkin_attempts"] = ck.Attempts
+			if ck.StreakDays > 0 {
+				m["checkin_streak"] = ck.StreakDays
+			}
+			if ck.Credit != nil {
+				m["checkin_credit"] = ck.Credit
+			}
+			if ck.LastAt > 0 {
+				m["checkin_last_at"] = time.UnixMilli(ck.LastAt).UTC()
+			}
+			if ck.Status == "pending" && ck.Attempts == 0 && ck.FirstAt > nowMS {
+				m["checkin_next_at"] = time.UnixMilli(ck.FirstAt).UTC()
+			} else if ck.Status == "failed" && ck.Attempts == 1 && !ck.RetryEnd && ck.RetryAt > nowMS {
+				m["checkin_next_at"] = time.UnixMilli(ck.RetryAt).UTC()
+			}
+			if ck.Message != "" {
+				m["checkin_message"] = ck.Message
 			}
 			out = append(out, m)
 		}
@@ -229,7 +300,10 @@ func (s *Server) accountsRoute(w http.ResponseWriter, r *http.Request, p []strin
 		items := make([]map[string]any, 0, len(b.IDs))
 		ok := 0
 		for _, id := range b.IDs {
-			var e error
+			var (
+				e      error
+				detail string
+			)
 			switch b.Action {
 			case "enable", "disable":
 				v := b.Action == "enable"
@@ -242,15 +316,32 @@ func (s *Server) accountsRoute(w http.ResponseWriter, r *http.Request, p []strin
 				e = s.Gateway.RefreshAccount(ctx, id)
 			case "quota":
 				e = s.Gateway.RefreshQuota(ctx, id)
+			case "checkin":
+				var res gate.CheckinActionResult
+				res, e = s.Gateway.CheckinAccount(ctx, id)
+				detail = res.Message
+			case "welfare":
+				var res gate.CheckinActionResult
+				res, e = s.Gateway.RunWelfareAccount(ctx, id)
+				detail = res.Message
 			default:
 				writeJSONError(w, 400, "invalid_action", "批量操作无效")
 				return
 			}
 			status := "success"
 			item := map[string]any{"id": id, "status": status}
+			if detail != "" {
+				item["message"] = detail
+			}
 			if e != nil {
 				item["status"] = "failed"
-				item["error"] = "操作失败"
+				if detail != "" {
+					item["error"] = detail
+				} else if errors.Is(e, gate.ErrCheckinBusy) {
+					item["error"] = "正在签到中"
+				} else {
+					item["error"] = "操作失败"
+				}
 			} else {
 				if b.Action == "enable" || b.Action == "disable" || b.Action == "delete" {
 					s.Gateway.InvalidateCatalog(id)
@@ -270,40 +361,128 @@ func (s *Server) accountsRoute(w http.ResponseWriter, r *http.Request, p []strin
 }
 
 func (s *Server) oauthRoute(w http.ResponseWriter, r *http.Request, p []string) {
+	if len(p) > 0 && p[0] == "oauth" {
+		p = append([]string{"accounts"}, p...)
+	}
+	var proxyID string
+	if s.Gateway != nil {
+		proxyID = s.Gateway.Settings().GlobalProxyID
+	}
 	switch {
 	case len(p) >= 3 && p[1] == "oauth" && p[2] == "start" && r.Method == http.MethodPost:
 		var b struct {
-			Region string `json:"region"`
+			Region     string `json:"region"`
+			ForceLogin bool   `json:"force_login"`
 		}
 		if e := decodeJSON(w, r, &b, 4096); e != nil {
 			return
 		}
-		ctx := transport.WithProxy(r.Context(), s.Gateway.Settings().GlobalProxyID)
-		login, e := s.Provider.StartLogin(ctx, b.Region)
+		ctx := transport.WithProxy(r.Context(), proxyID)
+		login, e := s.Provider.StartLoginWithOptions(ctx, b.Region, provider.LoginOptions{ForceLogin: b.ForceLogin})
 		if e != nil {
+			s.logWarn("oauth_start_failed", "region", b.Region, "error", e.Error())
 			apiError(w, e)
 			return
 		}
 		writeJSON(w, 200, login)
 	case len(p) >= 4 && p[1] == "oauth" && p[3] == "poll" && r.Method == http.MethodPost:
-		ctx := transport.WithProxy(r.Context(), s.Gateway.Settings().GlobalProxyID)
-		a, pending, e := s.Provider.PollLogin(ctx, p[2])
+		ctx := transport.WithProxy(r.Context(), proxyID)
+		a, pending, e := s.Provider.StageLogin(ctx, p[2])
 		if e != nil {
-			writeJSON(w, 200, map[string]any{"status": "failed", "message": "授权失败"})
+			s.logWarn("oauth_poll_failed", "session_id", p[2], "error", e.Error())
+			writeJSON(w, 200, map[string]any{"status": "failed", "message": oauthErrorMessage(e)})
 			return
 		}
 		if pending {
 			writeJSON(w, 200, map[string]any{"status": "pending"})
 			return
 		}
-		if e = s.Store.SaveAccount(*a); e != nil {
-			writeJSON(w, 200, map[string]any{"status": "failed", "message": "账号保存失败"})
+		existing, lookupErr := s.Store.GetAccount(a.ID)
+		if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+			s.logWarn("oauth_lookup_failed", "account_id", a.ID, "error", lookupErr.Error())
+			writeJSON(w, 200, map[string]any{"status": "failed", "message": "查询现有账号失败，请重试"})
 			return
 		}
-		s.Gateway.InvalidateCatalog(a.ID)
-		writeJSON(w, 200, map[string]any{"status": "success", "account": a.Public()})
+		payload := map[string]any{
+			"status":  "confirm",
+			"exists":  lookupErr == nil,
+			"account": a.Public(),
+		}
+		if lookupErr == nil {
+			payload["existing"] = existing.Public()
+		}
+		writeJSON(w, 200, payload)
+	case len(p) >= 4 && p[1] == "oauth" && p[3] == "confirm" && r.Method == http.MethodPost:
+		a, e := s.Provider.PeekPendingLogin(p[2])
+		if e != nil {
+			if errors.Is(e, provider.ErrLoginPending) {
+				writeJSON(w, 200, map[string]any{"status": "pending"})
+				return
+			}
+			s.logWarn("oauth_confirm_failed", "session_id", p[2], "error", e.Error())
+			writeJSON(w, 200, map[string]any{"status": "failed", "message": oauthErrorMessage(e)})
+			return
+		}
+		_, lookupErr := s.Store.GetAccount(a.ID)
+		if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+			s.logWarn("oauth_confirm_lookup_failed", "account_id", a.ID, "error", lookupErr.Error())
+			writeJSON(w, 200, map[string]any{"status": "failed", "message": "查询现有账号失败，请重试"})
+			return
+		}
+		updated := lookupErr == nil
+		if e = s.Store.SaveAccount(*a); e != nil {
+			s.logWarn("oauth_save_failed", "account_id", a.ID, "error", e.Error())
+			writeJSON(w, 200, map[string]any{"status": "failed", "message": "账号保存失败，请重试"})
+			return
+		}
+		s.Provider.CompleteLogin(p[2])
+		if s.Gateway != nil {
+			s.Gateway.InvalidateCatalog(a.ID)
+		}
+		s.logInfo("oauth_account_imported", "account_id", a.ID, "region", a.Region, "updated", updated)
+		writeJSON(w, 200, map[string]any{"status": "success", "updated": updated, "account": a.Public()})
+	case len(p) >= 4 && p[1] == "oauth" && p[3] == "cancel" && r.Method == http.MethodPost:
+		cancelled := s.Provider.CancelLogin(p[2])
+		writeJSON(w, 200, map[string]any{"ok": true, "cancelled": cancelled})
 	default:
 		writeJSONError(w, 404, "not_found", "未找到授权接口")
+	}
+}
+
+func (s *Server) logInfo(msg string, args ...any) {
+	if s.Gateway != nil && s.Gateway.Logger != nil {
+		s.Gateway.Logger.Info(msg, args...)
+	}
+}
+
+func (s *Server) logWarn(msg string, args ...any) {
+	if s.Gateway != nil && s.Gateway.Logger != nil {
+		s.Gateway.Logger.Warn(msg, args...)
+	}
+}
+
+func oauthErrorMessage(err error) string {
+	var upstream *provider.UpstreamError
+	if errors.As(err, &upstream) {
+		if upstream.Code != 0 {
+			return "官方授权服务返回异常（业务码 " + strconv.Itoa(upstream.Code) + "），请重试"
+		}
+		if upstream.StatusCode != 0 {
+			return "官方授权服务返回 HTTP " + strconv.Itoa(upstream.StatusCode) + "，请重试"
+		}
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "not found"):
+		return "授权会话已失效或已过期，请重新创建授权链接"
+	case strings.Contains(msg, "expired"):
+		return "授权会话已过期，请重新创建授权链接"
+	case strings.Contains(msg, "consumed"):
+		return "授权会话已使用，请重新创建授权链接"
+	case strings.Contains(msg, "account response") || strings.Contains(msg, "OAuth token") || strings.Contains(msg, "normalized"):
+		return "官方返回的账号凭据不完整，请重新授权"
+	default:
+		return "授权检查失败，请检查网络或代理设置后重试"
 	}
 }
 
@@ -436,6 +615,10 @@ func (s *Server) modelsRoute(w http.ResponseWriter, r *http.Request, p []string)
 			rule.Enabled = *b.Enabled
 		}
 		if e := s.Gateway.SetModelRule(r.Context(), rule); e != nil {
+			if errors.Is(e, store.ErrAliasConflict) {
+				writeJSONError(w, 409, "alias_conflict", e.Error())
+				return
+			}
 			apiError(w, e)
 			return
 		}
@@ -486,9 +669,16 @@ func (s *Server) settingsRoute(w http.ResponseWriter, r *http.Request) {
 	if e := decodeJSON(w, r, &patch, 16<<10); e != nil {
 		return
 	}
+	probe := s.Gateway.Settings()
+	for k, x := range patch {
+		one := map[string]json.RawMessage{k: x}
+		b, err := json.Marshal(one)
+		if err != nil || json.Unmarshal(b, &probe) != nil {
+			writeJSONError(w, 400, "invalid_settings", "设置字段格式无效")
+			return
+		}
+	}
 	settings, e := s.Gateway.ChangeSettings(r.Context(), func(v *store.Settings) {
-		raw, _ := json.Marshal(v)
-		_ = json.Unmarshal(raw, v)
 		for k, x := range patch {
 			one := map[string]json.RawMessage{k: x}
 			b, _ := json.Marshal(one)
@@ -496,6 +686,10 @@ func (s *Server) settingsRoute(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 	if e != nil {
+		if validateErr := settings.Validate(); validateErr != nil {
+			writeJSONError(w, 400, "invalid_settings", validateErr.Error())
+			return
+		}
 		apiError(w, e)
 		return
 	}
@@ -603,6 +797,9 @@ func logFilter(r *http.Request) store.LogFilter {
 	q := r.URL.Query()
 	f := store.LogFilter{Limit: 100}
 	f.AccountID = q.Get("account_id")
+	if f.AccountID == "" {
+		f.AccountID = q.Get("account")
+	}
 	f.Model = q.Get("model")
 	if n, e := strconv.Atoi(q.Get("limit")); e == nil && n > 0 {
 		f.Limit = min(n, 500)

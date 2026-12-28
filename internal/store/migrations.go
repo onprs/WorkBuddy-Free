@@ -15,7 +15,7 @@ func migrate(db *sql.DB) error {
 	if err := tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	if version > 2 {
+	if version > 3 {
 		return errors.New("数据库版本高于程序支持的版本，禁止降级启动")
 	}
 	_, err = tx.Exec(`CREATE TABLE IF NOT EXISTS accounts (
@@ -48,7 +48,16 @@ CREATE TABLE IF NOT EXISTS account_state(
  quota_unit TEXT NOT NULL DEFAULT '',quota_reset_at INTEGER NOT NULL DEFAULT 0,quota_updated_at INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO account_state(account_id) SELECT id FROM accounts;
-PRAGMA user_version=2;`); err != nil {
+CREATE TABLE IF NOT EXISTS account_checkins(
+ account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+ plan_day TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT '',attempts INTEGER NOT NULL DEFAULT 0,
+ first_at INTEGER NOT NULL DEFAULT 0,retry_at INTEGER NOT NULL DEFAULT 0,retry_end INTEGER NOT NULL DEFAULT 0,
+ last_at INTEGER NOT NULL DEFAULT 0,last_success_day TEXT NOT NULL DEFAULT '',credit REAL,
+ streak_days INTEGER NOT NULL DEFAULT 0,welfare_day TEXT NOT NULL DEFAULT '',
+ message TEXT NOT NULL DEFAULT '',updated_at INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO account_checkins(account_id) SELECT id FROM accounts;
+PRAGMA user_version=3;`); err != nil {
 		return err
 	}
 	if err := migrateAdminAuth(tx); err != nil {

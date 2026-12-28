@@ -170,11 +170,17 @@ func (c *Client) requestWithHeaders(ctx context.Context, method, endpoint string
 		} else {
 			req.Header.Set("User-Agent", userAgentCN)
 		}
-		if strings.HasSuffix(endpoint, "/billing/meter/get-user-resource-summary") {
+		if strings.Contains(endpoint, "/billing/meter/") {
 			req.Header.Set("X-IDE-Type", "WorkBuddy")
 			if cred.Region == "intl" {
 				req.Header.Set("X-IDE-Name", "WorkBuddy")
 				req.Header.Set("X-IDE-Version", intlCatalogVersion)
+			} else {
+				req.Header.Set("X-IDE-Name", "WorkBuddy")
+			}
+			if origin := endpointOrigin(endpoint); origin != "" {
+				req.Header.Set("Origin", origin)
+				req.Header.Set("Referer", origin+"/")
 			}
 		}
 		if strings.HasSuffix(endpoint, "/v3/config") {
@@ -290,7 +296,8 @@ func (c *Client) Quota(ctx context.Context, account credential.Credential) (Quot
 		return Quota{}, &UpstreamError{Code: envelope.Code}
 	}
 	var data struct {
-		Packages []struct {
+		SubscriptionPackageName string `json:"SubscriptionPackageName"`
+		Packages                []struct {
 			Name   string          `json:"PackageName"`
 			Code   string          `json:"PackageCode"`
 			Remain json.RawMessage `json:"CycleRemainCapacity"`
@@ -303,7 +310,8 @@ func (c *Client) Quota(ctx context.Context, account credential.Credential) (Quot
 	}
 	if data.Packages == nil {
 		var top struct {
-			Packages []struct {
+			SubscriptionPackageName string `json:"SubscriptionPackageName"`
+			Packages                []struct {
 				Name   string          `json:"PackageName"`
 				Code   string          `json:"PackageCode"`
 				Remain json.RawMessage `json:"CycleRemainCapacity"`
@@ -315,8 +323,11 @@ func (c *Client) Quota(ctx context.Context, account credential.Credential) (Quot
 			return Quota{}, fmt.Errorf("invalid quota summary: %w", err)
 		}
 		data.Packages = top.Packages
+		if data.SubscriptionPackageName == "" {
+			data.SubscriptionPackageName = top.SubscriptionPackageName
+		}
 	}
-	quota := Quota{}
+	quota := Quota{Plan: strings.TrimSpace(data.SubscriptionPackageName)}
 	var remain, total float64
 	var gotRemain, gotTotal bool
 	unitSet := false
@@ -329,11 +340,14 @@ func (c *Client) Quota(ctx context.Context, account credential.Credential) (Quot
 			total += v
 			gotTotal = true
 		}
+		unit := normalizeQuotaUnit(pkg.Unit)
 		if !unitSet {
-			quota.Unit = pkg.Unit
+			quota.Unit = unit
 			unitSet = true
-		} else if pkg.Unit != quota.Unit {
+		} else if unit != "" && quota.Unit != "" && unit != quota.Unit {
 			return Quota{}, ErrQuotaUnsupported
+		} else if quota.Unit == "" && unit != "" {
+			quota.Unit = unit
 		}
 		if quota.Plan == "" {
 			quota.Plan = pkg.Name
@@ -352,6 +366,118 @@ func (c *Client) Quota(ctx context.Context, account credential.Credential) (Quot
 		quota.Total = &total
 	}
 	return quota, nil
+}
+
+// QuotaWithExpiry 在 Quota 基础上补充查询资源明细端点，尽量获取最早到期时间戳（失败不影响主额度返回）。
+func (c *Client) QuotaWithExpiry(ctx context.Context, account credential.Credential) (Quota, error) {
+	quota, err := c.Quota(ctx, account)
+	if err != nil {
+		return quota, err
+	}
+	base, baseErr := c.base(account.Region)
+	if baseErr != nil {
+		return quota, nil
+	}
+	account = c.billingAccount(account)
+	if c.ControlTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.ControlTimeout)
+		defer cancel()
+	}
+	if resetAt := c.earliestQuotaResetAt(ctx, base, account); resetAt > 0 {
+		quota.ResetAt = resetAt
+	}
+	return quota, nil
+}
+
+func normalizeQuotaUnit(unit string) string {
+	trimmed := strings.TrimSpace(unit)
+	switch strings.ToLower(trimmed) {
+	case "credit", "credits":
+		return "credits"
+	default:
+		return trimmed
+	}
+}
+
+func (c *Client) earliestQuotaResetAt(ctx context.Context, base string, account credential.Credential) int64 {
+	resp, err := c.request(ctx, http.MethodPost, base+"/v2/billing/meter/get-user-resource", []byte("{}"), &account)
+	if err != nil {
+		return 0
+	}
+	raw, err := readJSONResponse(resp)
+	if err != nil {
+		return 0
+	}
+	data, _, _, err := decodeEnvelope(raw)
+	if err != nil || len(data) == 0 {
+		return 0
+	}
+	var wrapper struct {
+		Response struct {
+			Data struct {
+				Accounts []struct {
+					CycleRemain      json.RawMessage `json:"CycleCapacityRemainPrecise"`
+					CycleRemainAlt   json.RawMessage `json:"CycleCapacityRemain"`
+					Remain           json.RawMessage `json:"CapacityRemainPrecise"`
+					RemainAlt        json.RawMessage `json:"CapacityRemain"`
+					CycleEndTime     string          `json:"CycleEndTime"`
+					DeductionEndTime int64           `json:"DeductionEndTime"`
+				} `json:"Accounts"`
+			} `json:"Data"`
+		} `json:"Response"`
+	}
+	if json.Unmarshal(data, &wrapper) != nil {
+		return 0
+	}
+	now := time.Now()
+	var earliest int64
+	for _, acc := range wrapper.Response.Data.Accounts {
+		remain := firstPositiveNumber(acc.CycleRemain, acc.CycleRemainAlt, acc.Remain, acc.RemainAlt)
+		if remain <= 0 {
+			continue
+		}
+		exp := parseResourceExpiry(acc.CycleEndTime, acc.DeductionEndTime)
+		if exp <= now.Unix() {
+			continue
+		}
+		if earliest == 0 || exp < earliest {
+			earliest = exp
+		}
+	}
+	return earliest
+}
+
+func firstPositiveNumber(values ...json.RawMessage) float64 {
+	for _, raw := range values {
+		if v, ok := quotaNumber(raw); ok && v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+var beijingZone = time.FixedZone("UTC+8", 8*3600)
+
+func parseResourceExpiry(cycleEnd string, deductionEndMs int64) int64 {
+	cycleEnd = strings.TrimSpace(cycleEnd)
+	if cycleEnd != "" && !strings.HasPrefix(cycleEnd, "9999-") {
+		for _, layout := range []string{"2006-01-02 15:04:05", time.RFC3339, "2006-01-02T15:04:05", "2006-01-02"} {
+			if ts, err := time.ParseInLocation(layout, cycleEnd, beijingZone); err == nil {
+				return ts.Unix()
+			}
+		}
+	}
+	if deductionEndMs > 1e12 {
+		// 忽略超长占位时间（如 2035 年以后）
+		sec := deductionEndMs / 1000
+		if sec < time.Now().AddDate(5, 0, 0).Unix() {
+			return sec
+		}
+	} else if deductionEndMs > 0 && deductionEndMs < time.Now().AddDate(5, 0, 0).Unix() {
+		return deductionEndMs
+	}
+	return 0
 }
 
 func quotaNumber(raw json.RawMessage) (float64, bool) {

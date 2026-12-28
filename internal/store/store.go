@@ -118,6 +118,10 @@ VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET region=excluded.region
 	if err != nil {
 		return err
 	}
+	_, err = tx.Exec(`INSERT OR IGNORE INTO account_checkins(account_id) VALUES(?)`, c.ID)
+	if err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

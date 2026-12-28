@@ -11,6 +11,7 @@ services:
       WG_ADMIN_ADDR: 0.0.0.0:8080
       WG_API_ADDR: 0.0.0.0:8081
       WG_DATA_DIR: /data
+      WG_ADMIN_AUTH: ${WG_ADMIN_AUTH:-false}
       WG_ADMIN_KEY: ${WG_ADMIN_KEY:-}
       WG_API_KEY: ${WG_API_KEY:-}
       WG_ADMIN_COOKIE_SECURE: ${WG_ADMIN_COOKIE_SECURE:-false}
